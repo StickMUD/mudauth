@@ -1,18 +1,26 @@
 """Optional mail sending for mudauth: configuration, message checks, codes.
 
 Mail is off unless every required ``MAIL_*`` variable is set. This module
-holds the parts that need no network: reading the configuration, deciding
-whether a request is acceptable, drawing a numeric code and building the
-message in the form the Gmail API takes. Uses only the standard library.
+reads the configuration, decides whether a request is acceptable, draws a
+numeric code, builds the message in the form the Gmail API takes and sends
+it. Uses only the standard library.
 """
 
 from __future__ import annotations
 
 import base64
+import http.client
+import json
 import os
+import re
 import secrets
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from email.message import EmailMessage
+
+from . import providers
 
 # Module-level so a test can point them at a local server.
 GMAIL_TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -148,3 +156,100 @@ def build_raw(sender: str, to: str, subject: str, text: str) -> str:
     msg["Subject"] = subject
     msg.set_content(text)
     return base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
+
+
+def _post(step: str, url: str, data: bytes, headers: dict[str, str]) -> tuple[int, object]:
+    """POST and return the status and the reply parsed as JSON.
+
+    The reply is ``None`` when the body is not JSON. Status 0 means no HTTP
+    answer came back; that is logged here by exception class only, since an
+    exception's text can carry the URL or a socket detail.
+    """
+    headers = {"User-Agent": providers.user_agent(), **headers}
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=providers._FETCH_TIMEOUT) as resp:
+            status, body = resp.status, resp.read()
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        try:
+            body = exc.read()
+        except (OSError, http.client.HTTPException):
+            body = b""
+        finally:
+            exc.close()
+    except (OSError, http.client.HTTPException) as exc:
+        print(f"[auth] mail: {step} request error: {type(exc).__name__}", flush=True)
+        return 0, None
+    try:
+        return status, json.loads(body)
+    except ValueError:
+        return status, None
+
+
+def _machine_code(value: object) -> str:
+    """``value`` if it looks like one of Google's error codes, else ``""``.
+
+    Only codes reach the log: Google's free-text fields may echo a header,
+    and the To header is the player's address.
+    """
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", value):
+        return value
+    return ""
+
+
+def _send_reason(reply: object) -> object:
+    try:
+        return reply["error"]["errors"][0]["reason"]
+    except (KeyError, IndexError, TypeError):
+        return None
+
+
+def send_gmail(cfg: MailConfig, to: str, subject: str, text: str) -> bool:
+    """Send one message through the Gmail API.
+
+    Refreshes an access token, then posts the message. No token is cached:
+    at the hourly cap a refresh per send costs nothing. Returns True when
+    Google accepted the message and False, never raising, when either
+    request is refused or fails. Inputs must already have passed
+    ``message_problem()``.
+    """
+    form = urllib.parse.urlencode(
+        {
+            "grant_type": "refresh_token",
+            "refresh_token": cfg.refresh_token,
+            "client_id": cfg.client_id,
+            "client_secret": cfg.client_secret,
+        }
+    ).encode()
+    status, reply = _post(
+        "token",
+        GMAIL_TOKEN_URL,
+        form,
+        {"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    if not status:
+        return False
+    if not 200 <= status < 300:
+        code = _machine_code(reply.get("error") if isinstance(reply, dict) else None)
+        print(f"[auth] mail: token refresh failed: {status} {code}".rstrip(), flush=True)
+        return False
+    token = reply.get("access_token") if isinstance(reply, dict) else None
+    if not isinstance(token, str) or not token:
+        print(f"[auth] mail: token reply {status} had no access token", flush=True)
+        return False
+
+    body = json.dumps({"raw": build_raw(cfg.sender, to, subject, text)}).encode()
+    status, reply = _post(
+        "send",
+        GMAIL_SEND_URL,
+        body,
+        {"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+    )
+    if not status:
+        return False
+    if 200 <= status < 300:
+        return True
+    code = _machine_code(_send_reason(reply))
+    print(f"[auth] mail: send failed: {status} {code}".rstrip(), flush=True)
+    return False

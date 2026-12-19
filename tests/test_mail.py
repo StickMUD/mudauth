@@ -1,11 +1,18 @@
 import base64
+import contextlib
 import email
 import email.policy
+import io
+import json
 import os
+import threading
 import unittest
+from collections import namedtuple
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
+from urllib.parse import parse_qs
 
-from mudauth import mail
+from mudauth import mail, providers
 
 FULL = {
     "MAIL_GMAIL_CLIENT_ID": "1234567890-abcdefghijklmnop.apps.googleusercontent.com",
@@ -201,6 +208,196 @@ class CodeAndBodyTest(unittest.TestCase):
             "Body with {name} and a { brace\nline two",
         )
         self.assertEqual(msg.get_content_type(), "text/plain")
+
+
+CFG = mail.MailConfig(
+    client_id="9876543210-zyxwvutsrqponmlk.apps.googleusercontent.com",
+    client_secret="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456789abcdef",
+    refresh_token="1//0gDistinctiveRefreshToken-ZYXWVUTSRQPONMLKJIHGFEDCBA9876",
+    sender="Example MUD <mail@mud.example>",
+    max_per_hour=60,
+)
+
+Recorded = namedtuple("Recorded", "path headers body")
+
+
+class FakeGoogle:
+    """A local stand-in for Google's token and Gmail send endpoints."""
+
+    def __init__(self):
+        self.requests = []
+        self.token_reply = (
+            200,
+            {"access_token": "fake-access", "expires_in": 3599, "token_type": "Bearer"},
+        )
+        self.send_reply = (200, {"id": "m1"})
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                fake.requests.append(Recorded(self.path, self.headers, body))
+                if self.path == "/token":
+                    status, reply = fake.token_reply
+                else:
+                    status, reply = fake.send_reply
+                data = reply if isinstance(reply, bytes) else json.dumps(reply).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.thread = threading.Thread(
+            target=self.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+        self.thread.start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join()
+
+
+class SendGmailTest(unittest.TestCase):
+    def setUp(self):
+        self.google = FakeGoogle()
+        self.saved = (mail.GMAIL_TOKEN_URL, mail.GMAIL_SEND_URL)
+        mail.GMAIL_TOKEN_URL = self.google.base + "/token"
+        mail.GMAIL_SEND_URL = self.google.base + "/send"
+
+    def tearDown(self):
+        mail.GMAIL_TOKEN_URL, mail.GMAIL_SEND_URL = self.saved
+        self.google.close()
+
+    def _send(self, to="a@mud.example", subject="S", text="T"):
+        """Send, returning the result and everything printed."""
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ok = mail.send_gmail(CFG, to, subject, text)
+        return ok, out.getvalue()
+
+    def test_a_send_refreshes_a_token_then_posts_the_message(self):
+        self.assertTrue(mail.send_gmail(CFG, "a@mud.example", "S", "T"))
+        token_req, send_req = self.google.requests
+        self.assertEqual(token_req.path, "/token")
+        self.assertEqual(
+            token_req.headers["Content-Type"], "application/x-www-form-urlencoded"
+        )
+        self.assertEqual(token_req.headers["User-Agent"], providers.user_agent())
+        form = parse_qs(token_req.body.decode())
+        self.assertEqual(form["grant_type"], ["refresh_token"])
+        self.assertEqual(form["refresh_token"], [CFG.refresh_token])
+        self.assertEqual(form["client_id"], [CFG.client_id])
+        self.assertEqual(form["client_secret"], [CFG.client_secret])
+        self.assertEqual(send_req.path, "/send")
+        self.assertEqual(send_req.headers["Authorization"], "Bearer fake-access")
+        self.assertEqual(send_req.headers["Content-Type"], "application/json")
+        self.assertEqual(send_req.headers["User-Agent"], providers.user_agent())
+        raw = json.loads(send_req.body)["raw"]
+        self.assertIn(b"To: a@mud.example", base64.urlsafe_b64decode(raw))
+
+    def test_a_rejected_refresh_token_fails_and_keeps_the_secret_out(self):
+        self.google.token_reply = (
+            400,
+            {"error": "invalid_grant", "error_description": "Token has been expired"},
+        )
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertFalse(mail.send_gmail(CFG, "a@mud.example", "S", "T"))
+        self.assertEqual(len(self.google.requests), 1)  # no send attempted
+        self.assertIn("invalid_grant", out.getvalue())
+        self.assertIn("400", out.getvalue())
+        self.assertNotIn("expired", out.getvalue())
+        self.assertNotIn(CFG.refresh_token, out.getvalue())
+        self.assertNotIn(CFG.client_secret, out.getvalue())
+
+    def test_a_token_reply_without_an_access_token_fails_before_sending(self):
+        for reply in ({"token_type": "Bearer"}, {"access_token": 7}, b"<html>no</html>"):
+            with self.subTest(reply=reply):
+                self.google.requests.clear()
+                self.google.token_reply = (200, reply)
+                ok, _ = self._send()
+                self.assertFalse(ok)
+                self.assertEqual([r.path for r in self.google.requests], ["/token"])
+
+    def test_a_refused_send_fails(self):
+        self.google.send_reply = (403, {"error": {"message": "nope"}})
+        ok, out = self._send()
+        self.assertFalse(ok)
+        self.assertEqual(len(self.google.requests), 2)
+        self.assertIn("403", out)
+        self.assertNotIn("nope", out)
+
+    def test_a_refused_send_is_logged_by_its_reason_not_its_message(self):
+        text = "Recipient a@mud.example was refused"
+        self.google.send_reply = (
+            403,
+            {
+                "error": {
+                    "code": 403,
+                    "message": text,
+                    "errors": [
+                        {"domain": "global", "reason": "domainPolicy", "message": text}
+                    ],
+                }
+            },
+        )
+        ok, out = self._send()
+        self.assertFalse(ok)
+        self.assertIn("domainPolicy", out)
+        self.assertNotIn("a@mud.example", out)
+        self.assertNotIn("refused", out)
+
+    def test_a_send_error_body_that_is_not_json_fails(self):
+        self.google.send_reply = (500, b"<html>a@mud.example</html>")
+        ok, out = self._send()
+        self.assertFalse(ok)
+        self.assertIn("500", out)
+        self.assertNotIn("a@mud.example", out)
+
+    def test_an_unreachable_google_fails(self):
+        mail.GMAIL_TOKEN_URL = "http://127.0.0.1:1/token"
+        ok, out = self._send()
+        self.assertFalse(ok)
+        self.assertEqual(self.google.requests, [])
+        self.assertIn("URLError", out)
+
+    def test_no_log_line_holds_the_address_or_the_text(self):
+        to, subject, text = (
+            "someone.distinct@mud.example",
+            "Subject-Zeta-77",
+            "Body-Omega-88",
+        )
+        ok, good_out = self._send(to, subject, text)
+        self.assertTrue(ok)
+        self.google.send_reply = (
+            400,
+            {
+                "error": {
+                    "code": 400,
+                    "message": f"Invalid To header: {to} {subject} {text}",
+                    "errors": [{"reason": "badRequest", "message": f"{to}"}],
+                }
+            },
+        )
+        ok, bad_out = self._send(to, subject, text)
+        self.assertFalse(ok)
+        self.assertIn("badRequest", bad_out)
+        for out in (good_out, bad_out):
+            for secret in (
+                to,
+                "someone.distinct",
+                subject,
+                text,
+                CFG.refresh_token,
+                CFG.client_secret,
+                "fake-access",
+            ):
+                self.assertNotIn(secret, out)
 
 
 if __name__ == "__main__":
