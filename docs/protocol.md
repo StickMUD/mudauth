@@ -1,10 +1,12 @@
 # mudauth protocol
 
-`mudauth` exposes six HTTP endpoints on a loopback listener. The game *originates*
+`mudauth` exposes eight HTTP endpoints on a loopback listener. The game *originates*
 every request; the only inbound traffic from the internet is the browser hitting
 `/auth/login/*` and `/auth/callback` through your TLS proxy. A successful
 `/auth/token-poll` returns `{"provider","provider_id","username"}` exactly once,
-then forgets the nonce. The game maps that identity to its own accounts.
+then forgets the nonce. The game maps that identity to its own accounts. The two
+`/mail/` endpoints are optional: when mail is configured, the game can send a message,
+such as a confirmation code, through a Gmail mailbox.
 
 | Method | Path | Purpose |
 |--------|------|---------|
@@ -14,6 +16,8 @@ then forgets the nonce. The game maps that identity to its own accounts.
 | GET | `/auth/token-poll?nonce=` | Poll for the verified identity (returned once) |
 | POST | `/auth/login-cancel` `{nonce}` | Drop a pending login |
 | GET | `/auth/healthz` | Liveness check |
+| POST | `/mail/send` `{to, subject, text, code_digits}` | Send one message (optional; trusted caller only) |
+| GET | `/mail/result?id=` | Whether that message was sent (trusted caller only) |
 
 ---
 
@@ -173,6 +177,19 @@ verifies them; it has no store to keep them in.
   the recorded origin and the provider, so a hijack attempt can be told apart from a
   player moving from wifi to cellular. The nonce is never logged: it is a live
   credential.
+- **Mail:** `/mail/send` and `/mail/result` answer only the trusted loopback caller,
+  and mail turns on only when `AUTH_SERVICE_TOKEN` is set, so that caller is always a
+  loopback peer with no forwarding header and a matching `X-Auth-Service-Token`. The
+  check runs first on both endpoints, before the body is parsed or the id checked,
+  and before the service says whether mail is on, so any other caller gets the same 403
+  and learns nothing. A proxy that maps a prefix to the service root forwards `/mail/`
+  like any other path. The trusted-caller rule refuses such a request: it arrives with
+  a forwarding header, and the caller does not hold the token. Each refusal logs one `[auth][security]` line with
+  the peer and the claimed origin, never the body, the query or the token. Each send
+  logs the recipient's domain and the outcome (`sent` or `failed`); a failure also
+  logs Google's HTTP status and machine-readable error code, such as `invalid_grant`.
+  The service never logs the full address, the subject, the body, a code, the refresh
+  token, an access token, the client secret, or Google's free-text error messages.
 - **Passwords:** if the game keeps a password flow alongside this one, it should require
   TLS for it. That is the game's concern; `mudauth` never sees a password.
 
@@ -189,7 +206,7 @@ origin, and the URLs that reach them carry live nonces. A malformed request line
 reaches our handler code; the stdlib's own `send_error` response for that case carries
 none of these.
 
-Any path other than the six below answers **404** `{"error":"not found"}` — for both
+Any path other than the eight below answers **404** `{"error":"not found"}` — for both
 GET and POST. Methods other than GET and POST get the stdlib `http.server` default of
 **501**.
 
@@ -197,12 +214,15 @@ GET and POST. Methods other than GET and POST get the stdlib `http.server` defau
 
 | Status | Body | Trigger |
 |--------|------|---------|
-| 200 | `{"providers":["discord",…],"public_base":"https://mud.example"}` | Always |
+| 200 | `{"providers":["discord",…],"public_base":"https://mud.example","mail":false}` | Always |
 
 `providers` is the sorted list of providers with complete credentials in the
 environment; `public_base` is `AUTH_PUBLIC_BASE` with any trailing slash removed.
 A game should offer only the providers this call returns, and can take its browser
-base URL from `public_base` rather than configuring one of its own.
+base URL from `public_base` rather than configuring one of its own. `mail` is `true`
+when `/mail/send` can send: when the service started, every required `MAIL_*` setting
+was set and valid, and so was `AUTH_SERVICE_TOKEN`. A game can check it before
+offering anything that needs mail.
 
 ### `GET /auth/login/<provider>/<nonce>`
 
@@ -280,3 +300,58 @@ Body: `{"nonce":"<uuid>"}`, `Content-Type: application/json`. Bodies larger than
 
 This is what `mudauth check` probes. Use `GET`: `HEAD` is not implemented and answers
 501, so point monitoring at a GET.
+
+### `POST /mail/send`
+
+Optional. Sends one plain-text message from `MAIL_FROM` through the Gmail API. Only
+the trusted loopback caller may call it; see **Mail** under [Security](#security).
+
+Body: a JSON object, `Content-Type: application/json`. Bodies larger than 64 KiB, or
+that are not a JSON object, are read as empty and answer 400.
+
+| Field | Rule |
+|-------|------|
+| `to` | One plain address: at most 254 characters, exactly one `@` with text on both sides, and no whitespace, control character, `,`, `<`, `>`, `"` or `'` |
+| `subject` | 1 to 200 characters, no control characters |
+| `text` | The message body: 1 to 8000 characters |
+| `code_digits` | Optional. A whole number from 4 to 12. When set, `text` must contain the literal marker `{code}` |
+
+With `code_digits`, the service draws a numeric code of that many digits from Python's
+`secrets` module, puts it in place of every `{code}` in `text`, and returns it, so the
+game can store it and compare it with what the player types. Nothing else in `text` is
+treated as a placeholder. Without `code_digits`, `text` is sent exactly as given and
+`code` is `null`.
+
+The checks run in this order, and the first that fails decides the answer:
+
+| Status | Body | Trigger |
+|--------|------|---------|
+| 403 | `{"error":"forbidden"}` | The caller is not the trusted loopback caller. Checked first, whether mail is on or not. |
+| 503 | `{"error":"mail is not enabled"}` | Mail is off: a required setting was missing or invalid when the service started |
+| 400 | `{"error":"<reason>"}` | A field breaks a rule above; the reason names the field, such as `to must be one address` |
+| 429 | `{"error":"hourly limit reached"}` | `MAIL_MAX_PER_HOUR` messages (default 60) were already accepted in the last hour |
+| 202 | `{"id":"<uuid>","code":"042917"}` | Accepted; `code` is `null` without `code_digits` |
+
+A 202 means the message was accepted. The service sends it on a worker thread and
+answers at once, so poll `/mail/result` for the outcome. A refused request does not count toward the hourly limit;
+an accepted one does, even if Google later refuses it. The count is kept in memory and
+starts again from zero when the service restarts. The service does not retry a
+failed send.
+
+### `GET /mail/result?id=`
+
+Reports what happened to a message `/mail/send` accepted. Poll it every second or two
+until the status is no longer `pending`.
+
+| Status | Body | Trigger |
+|--------|------|---------|
+| 403 | `{"error":"forbidden"}` | The caller is not the trusted loopback caller. Checked first, whether mail is on or not. |
+| 503 | `{"error":"mail is not enabled"}` | Mail is off |
+| 400 | `{"error":"bad id"}` | `id` is missing, given more than once, or not a UUID in the canonical lowercase form `/mail/send` returned |
+| 404 | `{"error":"unknown id"}` | No message has this id: it was never issued, its result is more than ten minutes old, or the service restarted since |
+| 200 | `{"status":"pending"}` | Still sending |
+| 200 | `{"status":"sent"}` | Google accepted the message. Delivery is not confirmed; the recipient's server can still bounce the message or file it as spam. |
+| 200 | `{"status":"failed"}` | Google refused the access-token refresh or the message, or could not be reached. The service log says which, with Google's HTTP status and error code. |
+
+Results are kept for ten minutes from when the message was accepted, the same
+lifetime as a pending sign-in.
