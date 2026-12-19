@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 from urllib.parse import parse_qs
 
-from mudauth import mail, providers
+from mudauth import mail, providers, server
 
 FULL = {
     "MAIL_GMAIL_CLIENT_ID": "1234567890-abcdefghijklmnop.apps.googleusercontent.com",
@@ -75,6 +75,28 @@ class LoadConfigTest(unittest.TestCase):
                 self.assertIsNone(cfg)
                 self.assertTrue(any("MAIL_FROM" in p for p in problems))
 
+    def test_a_sender_that_is_not_exactly_one_address_is_off_and_named(self):
+        for bad in (
+            "a@mud.example, b@mud.example",
+            "Example MUD <a@mud.example>, b@mud.example",
+            "a@mud.example\u2028b@mud.example",
+            "a@mud.example\u0085",
+            "noreply",
+            "a@",
+            "undisclosed-recipients:;",
+        ):
+            with self.subTest(sender=bad):
+                cfg, problems = _config(**{**FULL, "MAIL_FROM": bad})
+                self.assertIsNone(cfg)
+                self.assertEqual(len(problems), 1)
+                self.assertIn("MAIL_FROM", problems[0])
+                self.assertNotIn(bad, problems[0])
+
+    def test_a_sender_with_a_quoted_display_name_is_accepted(self):
+        cfg, problems = _config(**{**FULL, "MAIL_FROM": '"Example MUD, Inc" <a@mud.example>'})
+        self.assertEqual(problems, [])
+        self.assertEqual(cfg.sender, '"Example MUD, Inc" <a@mud.example>')
+
     def test_no_problem_line_holds_a_secret(self):
         cases = [
             {**FULL, "MAIL_MAX_PER_HOUR": "many"},
@@ -118,11 +140,28 @@ class MessageProblemTest(unittest.TestCase):
             "a@mud.example\r\nBcc: x@evil.example",
             "a\x00@mud.example",
             "a" * 250 + "@mud.example",
+            "j\u00f6rg@b.example",
+            "a@b\u00fccher.example",
+            "a:b@c.example",
+            "a;b@c.example",
+            "a(b)@c.example",
+            "a[b]@c.example",
+            "a@[127.0.0.1]",
+            "a\\b@c.example",
+            "o'brien@mud.example",
+            "a@localhost",
+            "a@mud.example\n",
+            "a\u2028@mud.example",
             7,
             None,
         ):
             with self.subTest(to=to):
                 self.assertIsNotNone(mail.message_problem(to, "s", "t", None))
+
+    def test_plain_recipients_are_accepted(self):
+        for to in ("a.b+c@mud.example", "player+tag@mail.mud.example", "A_1-x@mud-2.example"):
+            with self.subTest(to=to):
+                self.assertIsNone(mail.message_problem(to, "s", "t", None))
 
     def test_a_recipient_of_254_characters_is_accepted(self):
         to = "a" * (254 - len("@mud.example")) + "@mud.example"
@@ -130,11 +169,32 @@ class MessageProblemTest(unittest.TestCase):
         self.assertIsNone(mail.message_problem(to, "s", "t", None))
 
     def test_a_subject_with_a_control_character_is_refused(self):
-        for subject in ("a\nb", "a\rb", "a\r\nBcc: x@evil.example", "a\x00b", "a\tb"):
+        for subject in (
+            "a\nb",
+            "a\rb",
+            "a\r\nBcc: x@evil.example",
+            "a\x00b",
+            "a\tb",
+            "a\x7fb",
+            "a\u0085b",
+            "a\u2028b",
+            "a\u2029b",
+            "a\ud800b",
+        ):
             with self.subTest(subject=subject):
                 self.assertIsNotNone(
                     mail.message_problem("a@mud.example", subject, "t", None)
                 )
+
+    def test_text_with_a_lone_surrogate_is_refused(self):
+        self.assertIsNotNone(
+            mail.message_problem("a@mud.example", "s", "a\udc80b", None)
+        )
+
+    def test_text_with_line_feeds_is_accepted(self):
+        self.assertIsNone(
+            mail.message_problem("a@mud.example", "s", "one\ntwo\n\nthree", None)
+        )
 
     def test_an_oversized_subject_or_text_is_refused(self):
         self.assertIsNone(
@@ -187,6 +247,9 @@ class CodeAndBodyTest(unittest.TestCase):
         for digits in (4, 8, 12):
             code = mail.make_code(digits)
             self.assertRegex(code, rf"^\d{{{digits}}}$")
+
+    def test_results_live_as_long_as_a_pending_sign_in(self):
+        self.assertEqual(mail.RESULT_TTL, server.PENDING_TTL)
 
     def test_codes_differ(self):
         self.assertGreater(len({mail.make_code(8) for _ in range(50)}), 45)
@@ -402,10 +465,6 @@ class SendGmailTest(unittest.TestCase):
                 self.assertNotIn(secret, out)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class MailerTest(unittest.TestCase):
     def setUp(self):
         self.sent = []
@@ -576,7 +635,6 @@ class MailerTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             _, body = self.mailer.submit("A@Mud.Example", "Secret subject", "Code {code}", 6)
             self.settled(body["id"])
-            time.sleep(0.05)
         log = out.getvalue()
         self.assertIn("[auth] mail: sent \u2014 domain=mud.example", log)
         self.assertNotIn("A@Mud.Example", log.replace("domain=mud.example", ""))
@@ -591,7 +649,6 @@ class MailerTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             _, body = self.mailer.submit("a@mud.example", "S", "t")
             self.settled(body["id"])
-            time.sleep(0.05)
         self.assertIn("[auth] mail: failed \u2014 domain=mud.example", out.getvalue())
 
     def test_the_worker_is_a_named_daemon_thread(self):
@@ -608,3 +665,7 @@ class MailerTest(unittest.TestCase):
         self.mailer = mailer
         self.settled(body["id"])
         self.assertEqual(seen, [(True, "mudauth-mail")])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -16,6 +16,7 @@ import re
 import secrets
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -49,7 +50,15 @@ _REQUIRED = (
     "MAIL_GMAIL_REFRESH_TOKEN",
     "MAIL_FROM",
 )
-_ADDRESS_FORBIDDEN = ",<>\"'"
+# A conservative ASCII addr-spec. Anything wider (quotes, comments, a domain
+# literal, non-ASCII) is something the message builder would refuse, rewrite or
+# encode, so the caller would get a 202 for a message never sent as given.
+_PLAIN_ADDRESS = re.compile(
+    r"[A-Za-z0-9.!#$%&*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"
+)
+# C0 and C1 controls (NEL included), lone surrogates, and the Unicode line and
+# paragraph separators, which some mail software treats as line breaks.
+_CONTROL_CATEGORIES = frozenset({"Cc", "Cs", "Zl", "Zp"})
 
 
 @dataclass(frozen=True)
@@ -64,7 +73,21 @@ class MailConfig:
 
 
 def _has_control(value: str) -> bool:
-    return any(ord(c) < 32 or ord(c) == 127 for c in value)
+    return any(unicodedata.category(c) in _CONTROL_CATEGORIES for c in value)
+
+
+def _is_one_address(value: str) -> bool:
+    """Whether a header holding ``value`` parses as exactly one full address."""
+    msg = EmailMessage()
+    try:
+        msg["From"] = value
+        header = msg["From"]
+    except Exception:  # noqa: BLE001 - the parser raises assorted errors, e.g. IndexError
+        return False
+    if header.defects or len(header.addresses) != 1:
+        return False
+    address = header.addresses[0]
+    return bool(address.username and address.domain)
 
 
 def load_config() -> tuple[MailConfig | None, list[str]]:
@@ -80,8 +103,11 @@ def load_config() -> tuple[MailConfig | None, list[str]]:
         return None, []
 
     problems = [f"{name} is not set" for name, v in values.items() if not v]
-    if values["MAIL_FROM"] and _has_control(values["MAIL_FROM"]):
-        problems.append("MAIL_FROM contains a control character")
+    if values["MAIL_FROM"]:
+        if _has_control(values["MAIL_FROM"]):
+            problems.append("MAIL_FROM contains a control character")
+        elif not _is_one_address(values["MAIL_FROM"]):
+            problems.append("MAIL_FROM must be exactly one address")
 
     max_per_hour = DEFAULT_MAX_PER_HOUR
     if cap_text:
@@ -116,9 +142,8 @@ def _address_problem(to: object) -> str | None:
     local, domain = to.split("@")
     if not local or not domain:
         return "to must be one address"
-    for c in to:
-        if c.isspace() or _has_control(c) or c in _ADDRESS_FORBIDDEN:
-            return "to must be one plain address"
+    if not _PLAIN_ADDRESS.fullmatch(to):
+        return "to must be one plain address"
     return None
 
 
@@ -137,6 +162,8 @@ def message_problem(to, subject, text, code_digits) -> str | None:
         return "text must be text"
     if len(text) > MAX_TEXT:
         return "text is too long"
+    if any(unicodedata.category(c) == "Cs" for c in text):
+        return "text must not contain lone surrogates"
     if code_digits is not None:
         if not isinstance(code_digits, int) or isinstance(code_digits, bool):
             return "code_digits must be a whole number"
@@ -217,9 +244,11 @@ def send_gmail(cfg: MailConfig, to: str, subject: str, text: str) -> bool:
 
     Refreshes an access token, then posts the message. No token is cached:
     at the hourly cap a refresh per send costs nothing. Returns True when
-    Google accepted the message and False, never raising, when either
-    request is refused or fails. Inputs must already have passed
-    ``message_problem()``.
+    Google accepted the message and False when either request is refused
+    or fails. An unexpected error, such as a malformed token reply or a
+    message that cannot be encoded, can still raise; ``Mailer``'s worker
+    catches it and counts the send as failed. Inputs must already have
+    passed ``message_problem()``.
     """
     form = urllib.parse.urlencode(
         {
@@ -319,12 +348,16 @@ class Mailer:
             print(f"[auth] mail: send raised {type(exc).__name__}", flush=True)
             ok = False
         outcome = "sent" if ok else "failed"
-        with self._lock:
-            entry = self._results.get(mail_id)
-            if entry is not None:
-                self._results[mail_id] = (outcome, entry[1])
-        domain = to.rsplit("@", 1)[-1].lower()
-        print(f"[auth] mail: {outcome} \u2014 domain={domain}", flush=True)
+        # Log before storing, so a caller that sees the result also sees the
+        # line; store in ``finally`` so a failed print cannot leave it pending.
+        try:
+            domain = to.rsplit("@", 1)[-1].lower()
+            print(f"[auth] mail: {outcome} \u2014 domain={domain}", flush=True)
+        finally:
+            with self._lock:
+                entry = self._results.get(mail_id)
+                if entry is not None:
+                    self._results[mail_id] = (outcome, entry[1])
 
     def result(self, mail_id: str) -> str | None:
         """``"pending"``, ``"sent"`` or ``"failed"``; ``None`` if unknown or expired."""
