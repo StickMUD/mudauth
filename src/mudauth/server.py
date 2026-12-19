@@ -838,14 +838,19 @@ class AuthHandler(BaseHTTPRequestHandler):
         self._json(403, {"error": "forbidden"})
 
     def _mail_send(self) -> None:
-        trusted = _is_trusted_loopback(self)
-        # Read the body even from a caller about to be refused: closing a
-        # socket with unread input can reset the connection, and the caller
-        # would see a reset in place of the 403.
-        body = self._read_json_body()
-        if not trusted:
+        if not _is_trusted_loopback(self):
+            # Drain the raw bytes, never parse them: closing a socket with
+            # unread input can reset the connection before the 403 arrives,
+            # and a body the parser chokes on would skip the refusal line.
+            try:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+            except ValueError:
+                length = 0
+            if 0 < length <= 64 * 1024:
+                self.rfile.read(length)
             self._refuse_mail("mail-send")
             return
+        body = self._read_json_body()
         mailer = AuthHandler.mailer
         if mailer is None:
             self._json(503, {"error": "mail is not enabled"})

@@ -11,6 +11,7 @@ DB-backed endpoints to test here.
 import contextlib
 import email.message
 import html
+import http.client
 import io
 import json
 import os
@@ -1773,6 +1774,45 @@ class MailHandlerTest(unittest.TestCase):
         )
         for secret in (_MESSAGE["to"], _MESSAGE["subject"], _MESSAGE["text"], "tok"):
             self.assertNotIn(secret, log)
+
+    def _assert_refused_once_without_a_traceback(self, send):
+        out, err = io.StringIO(), io.StringIO()
+        with _token("tok"), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            status, body = send()
+        self.assertEqual((status, body), (403, {"error": "forbidden"}))
+        refused = [line for line in out.getvalue().splitlines() if "[auth][security]" in line]
+        self.assertEqual(
+            refused,
+            ["[auth][security] mail-send: refused — peer=127.0.0.1 claimed=203.0.113.9"],
+        )
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertEqual(self.sent, [])
+
+    def test_a_deeply_nested_body_from_an_untrusted_caller_is_still_refused_and_logged(self):
+        # Valid in size, but json.loads raises RecursionError on it: an
+        # untrusted body must never reach the parser.
+        self._assert_refused_once_without_a_traceback(
+            lambda: self._request(
+                "POST", "/mail/send", b"[" * 30000, "tok",
+                {"X-Forwarded-For": "203.0.113.9"},
+            )
+        )
+
+    def test_an_unusable_content_length_from_an_untrusted_caller_is_refused_and_logged(self):
+        def send():
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            try:
+                conn.putrequest("POST", "/mail/send")
+                conn.putheader("Content-Length", "abc")
+                conn.putheader("X-Forwarded-For", "203.0.113.9")
+                conn.putheader(server.AUTH_SERVICE_TOKEN_HEADER, "tok")
+                conn.endheaders()
+                with conn.getresponse() as r:
+                    return r.status, json.loads(r.read().decode())
+            finally:
+                conn.close()
+
+        self._assert_refused_once_without_a_traceback(send)
 
     def test_a_refused_result_poll_logs_one_line_and_not_the_id(self):
         mail_id = str(uuid.uuid4())
