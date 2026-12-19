@@ -6,7 +6,9 @@ import io
 import json
 import os
 import threading
+import time
 import unittest
+import uuid
 from collections import namedtuple
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
@@ -402,3 +404,207 @@ class SendGmailTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MailerTest(unittest.TestCase):
+    def setUp(self):
+        self.sent = []
+        self.release = threading.Event()
+        self.result_value = True
+        self.raise_once = False
+        self.now = 1_000_000.0
+        patcher = mock.patch("time.time", lambda: self.now)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.release.set)
+        quiet = mock.patch("sys.stdout", io.StringIO())
+        quiet.start()
+        self.addCleanup(quiet.stop)
+        self.mailer = self.make_mailer(60)
+
+    def fake_send(self, *args):
+        self.sent.append(args)
+        self.release.wait(5)
+        if self.raise_once:
+            self.raise_once = False
+            raise RuntimeError("secret detail a@mud.example")
+        return self.result_value
+
+    def make_mailer(self, cap):
+        cfg = mail.MailConfig("id", "secret", "refresh", "Example MUD <m@mud.example>", cap)
+        return mail.Mailer(cfg, send=self.fake_send)
+
+    def settled(self, mail_id):
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            result = self.mailer.result(mail_id)
+            if result != "pending":
+                return result
+            time.sleep(0.005)
+        return self.mailer.result(mail_id)
+
+    def test_a_send_is_pending_then_sent(self):
+        status, body = self.mailer.submit("a@mud.example", "S", "Code: {code}", 8)
+        self.assertEqual(status, 202)
+        self.assertRegex(body["code"], r"^\d{8}$")
+        self.assertEqual(self.mailer.result(body["id"]), "pending")
+        self.release.set()
+        self.assertEqual(self.settled(body["id"]), "sent")
+        self.assertEqual(self.sent[0][3], f"Code: {body['code']}")
+        self.assertEqual(self.sent[0][1], "a@mud.example")
+        self.assertEqual(self.sent[0][2], "S")
+
+    def test_only_the_marker_is_replaced(self):
+        _, body = self.mailer.submit("a@mud.example", "S", "Hi {name}, { code {code}", 6)
+        self.release.set()
+        self.settled(body["id"])
+        self.assertEqual(self.sent[0][3], f"Hi {{name}}, {{ code {body['code']}")
+
+    def test_without_code_digits_there_is_no_code(self):
+        self.release.set()
+        status, body = self.mailer.submit("a@mud.example", "S", "{code}")
+        self.assertEqual(status, 202)
+        self.assertIsNone(body["code"])
+        self.settled(body["id"])
+        self.assertEqual(self.sent[0][3], "{code}")
+
+    def test_a_refused_message_is_400_and_starts_nothing(self):
+        mailer = self.make_mailer(1)
+        before = threading.active_count()
+        status, body = mailer.submit("not-an-address", "S", "text")
+        self.assertEqual(status, 400)
+        self.assertEqual(body, {"error": "to must be one address"})
+        self.assertEqual(self.sent, [])
+        self.assertEqual(threading.active_count(), before)
+        # the refusal did not use the one slot
+        self.release.set()
+        self.assertEqual(mailer.submit("a@mud.example", "S", "text")[0], 202)
+
+    def test_a_sender_that_returns_false_is_failed(self):
+        self.result_value = False
+        self.release.set()
+        _, body = self.mailer.submit("a@mud.example", "S", "text")
+        self.assertEqual(self.settled(body["id"]), "failed")
+
+    def test_a_sender_that_raises_is_failed_and_the_next_still_sends(self):
+        self.raise_once = True
+        self.release.set()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            _, first = self.mailer.submit("a@mud.example", "S", "text")
+            self.assertEqual(self.settled(first["id"]), "failed")
+            _, second = self.mailer.submit("a@mud.example", "S", "text")
+            self.assertEqual(self.settled(second["id"]), "sent")
+        self.assertIn("RuntimeError", out.getvalue())
+        self.assertNotIn("secret detail", out.getvalue())
+
+    def test_the_hourly_cap_answers_429(self):
+        mailer = self.make_mailer(2)
+        self.release.set()
+        self.assertEqual(mailer.submit("a@mud.example", "S", "t")[0], 202)
+        self.assertEqual(mailer.submit("a@mud.example", "S", "t")[0], 202)
+        status, body = mailer.submit("a@mud.example", "S", "t")
+        self.assertEqual((status, body), (429, {"error": "hourly limit reached"}))
+        deadline = time.monotonic() + 2
+        while len(self.sent) < 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        time.sleep(0.05)
+        self.assertEqual(len(self.sent), 2)
+
+    def test_the_cap_frees_up_after_an_hour(self):
+        mailer = self.make_mailer(1)
+        self.release.set()
+        self.assertEqual(mailer.submit("a@mud.example", "S", "t")[0], 202)
+        self.assertEqual(mailer.submit("a@mud.example", "S", "t")[0], 429)
+        self.now += 3601
+        self.assertEqual(mailer.submit("a@mud.example", "S", "t")[0], 202)
+
+    def test_two_submits_at_once_cannot_both_take_the_last_slot(self):
+        mailer = self.make_mailer(1)
+        barrier = threading.Barrier(2)
+        statuses = []
+
+        def go():
+            barrier.wait(2)
+            statuses.append(mailer.submit("a@mud.example", "S", "t")[0])
+
+        threads = [threading.Thread(target=go) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(5)
+        self.release.set()
+        self.assertEqual(sorted(statuses), [202, 429])
+        deadline = time.monotonic() + 2
+        while not self.sent and time.monotonic() < deadline:
+            time.sleep(0.005)
+        time.sleep(0.05)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_an_unknown_id_has_no_result(self):
+        self.assertIsNone(self.mailer.result(str(uuid.uuid4())))
+
+    def test_an_old_result_is_gone_even_before_sweep(self):
+        self.release.set()
+        _, body = self.mailer.submit("a@mud.example", "S", "t")
+        self.assertEqual(self.settled(body["id"]), "sent")
+        self.now += mail.RESULT_TTL + 1
+        self.assertIsNone(self.mailer.result(body["id"]))
+
+    def test_sweep_drops_an_old_result_and_old_send_times(self):
+        mailer = self.make_mailer(1)
+        self.release.set()
+        _, body = mailer.submit("a@mud.example", "S", "t")
+        self.settled(body["id"])
+        self.now += 3601
+        mailer.sweep()
+        self.assertIsNone(mailer.result(body["id"]))
+        self.assertEqual(mailer._results, {})
+        self.assertEqual(mailer._sends, [])
+
+    def test_sweep_keeps_a_fresh_result(self):
+        self.release.set()
+        _, body = self.mailer.submit("a@mud.example", "S", "t")
+        self.settled(body["id"])
+        self.now += 100
+        self.mailer.sweep()
+        self.assertEqual(self.mailer.result(body["id"]), "sent")
+
+    def test_a_send_logs_the_domain_and_outcome_only(self):
+        out = io.StringIO()
+        self.release.set()
+        with contextlib.redirect_stdout(out):
+            _, body = self.mailer.submit("A@Mud.Example", "Secret subject", "Code {code}", 6)
+            self.settled(body["id"])
+            time.sleep(0.05)
+        log = out.getvalue()
+        self.assertIn("[auth] mail: sent \u2014 domain=mud.example", log)
+        self.assertNotIn("A@Mud.Example", log.replace("domain=mud.example", ""))
+        self.assertNotIn("a@mud.example", log.lower().replace("domain=mud.example", ""))
+        self.assertNotIn("Secret subject", log)
+        self.assertNotIn(body["code"], log)
+
+    def test_a_failed_send_logs_failed(self):
+        self.result_value = False
+        self.release.set()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            _, body = self.mailer.submit("a@mud.example", "S", "t")
+            self.settled(body["id"])
+            time.sleep(0.05)
+        self.assertIn("[auth] mail: failed \u2014 domain=mud.example", out.getvalue())
+
+    def test_the_worker_is_a_named_daemon_thread(self):
+        seen = []
+        self.release.set()
+
+        def send(*args):
+            t = threading.current_thread()
+            seen.append((t.daemon, t.name))
+            return True
+
+        mailer = mail.Mailer(self.mailer._cfg, send=send)
+        _, body = mailer.submit("a@mud.example", "S", "t")
+        self.mailer = mailer
+        self.settled(body["id"])
+        self.assertEqual(seen, [(True, "mudauth-mail")])

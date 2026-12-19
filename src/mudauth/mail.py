@@ -14,9 +14,12 @@ import json
 import os
 import re
 import secrets
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import dataclass
 from email.message import EmailMessage
 
@@ -35,6 +38,10 @@ MAX_TEXT = 8000
 CODE_MARKER = "{code}"
 MIN_CODE_DIGITS = 4
 MAX_CODE_DIGITS = 12
+# The same ten minutes as server.PENDING_TTL; kept here so the modules do not
+# import each other.
+RESULT_TTL = 600
+_HOUR = 3600
 
 _REQUIRED = (
     "MAIL_GMAIL_CLIENT_ID",
@@ -253,3 +260,85 @@ def send_gmail(cfg: MailConfig, to: str, subject: str, text: str) -> bool:
     code = _machine_code(_send_reason(reply))
     print(f"[auth] mail: send failed: {status} {code}".rstrip(), flush=True)
     return False
+
+
+class Mailer:
+    """Checks a message, applies the hourly cap and sends on a worker thread.
+
+    Results live in memory for ``RESULT_TTL`` seconds, so a caller can poll
+    for the outcome. ``send`` is the one function a different transport
+    would replace.
+    """
+
+    def __init__(self, cfg: MailConfig, send=send_gmail) -> None:
+        self._cfg = cfg
+        self._send = send
+        self._lock = threading.Lock()
+        self._results: dict[str, tuple[str, float]] = {}
+        self._sends: list[float] = []
+
+    def submit(self, to, subject, text, code_digits=None) -> tuple[int, dict]:
+        """Accept a message for sending.
+
+        Returns ``(400, {"error": reason})`` for a refused message,
+        ``(429, {"error": "hourly limit reached"})`` over the cap, else
+        ``(202, {"id": ..., "code": ...})`` with the send started on a
+        daemon thread. ``code`` is ``None`` unless ``code_digits`` is given.
+        """
+        problem = message_problem(to, subject, text, code_digits)
+        if problem:
+            return 400, {"error": problem}
+
+        now = time.time()
+        with self._lock:
+            self._sends = [t for t in self._sends if now - t < _HOUR]
+            if len(self._sends) >= self._cfg.max_per_hour:
+                return 429, {"error": "hourly limit reached"}
+            self._sends.append(now)
+
+            code = None
+            if code_digits is not None:
+                code = make_code(code_digits)
+                text = text.replace(CODE_MARKER, code)
+            mail_id = str(uuid.uuid4())
+            self._results[mail_id] = ("pending", now)
+
+        threading.Thread(
+            target=self._work,
+            args=(mail_id, to, subject, text),
+            name="mudauth-mail",
+            daemon=True,
+        ).start()
+        return 202, {"id": mail_id, "code": code}
+
+    def _work(self, mail_id: str, to: str, subject: str, text: str) -> None:
+        try:
+            ok = bool(self._send(self._cfg, to, subject, text))
+        except Exception as exc:  # noqa: BLE001 - any sender failure is a failed send
+            # Class name only: an exception's text can carry the address.
+            print(f"[auth] mail: send raised {type(exc).__name__}", flush=True)
+            ok = False
+        outcome = "sent" if ok else "failed"
+        with self._lock:
+            entry = self._results.get(mail_id)
+            if entry is not None:
+                self._results[mail_id] = (outcome, entry[1])
+        domain = to.rsplit("@", 1)[-1].lower()
+        print(f"[auth] mail: {outcome} \u2014 domain={domain}", flush=True)
+
+    def result(self, mail_id: str) -> str | None:
+        """``"pending"``, ``"sent"`` or ``"failed"``; ``None`` if unknown or expired."""
+        with self._lock:
+            entry = self._results.get(mail_id)
+        if entry is None or time.time() - entry[1] > RESULT_TTL:
+            return None
+        return entry[0]
+
+    def sweep(self) -> None:
+        """Drop results older than ``RESULT_TTL`` and send times older than an hour."""
+        now = time.time()
+        with self._lock:
+            self._results = {
+                k: v for k, v in self._results.items() if now - v[1] <= RESULT_TTL
+            }
+            self._sends = [t for t in self._sends if now - t < _HOUR]
