@@ -1,15 +1,27 @@
-"""``mudauth`` command line: serve, check, apple-secret."""
+"""``mudauth`` command line: serve, check, apple-secret, mail-test, mail-authorize."""
 
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
+import hmac
+import json
 import os
+import secrets
 import sys
+import threading
 import time
-from urllib.parse import urlsplit
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
-from . import __version__, client, server
+from . import __version__, client, mail, server
 from .providers import SUPPORTED_PROVIDERS
+
+# Module-level so a test can shorten them.
+MAIL_TEST_POLL_SECONDS = 1.0
+MAIL_TEST_WAIT_SECONDS = 30
+MAIL_AUTHORIZE_WAIT_SECONDS = 300
 
 
 def load_env_file(path: str) -> dict[str, str]:
@@ -158,6 +170,21 @@ def check(args: argparse.Namespace) -> int:
     else:
         print("AUTH_SERVICE_TOKEN: not set — the loopback exemption falls back to "
               "peer + absent forwarding headers; see docs/deploy.md")
+    mail_cfg, mail_problems = mail.load_config()
+    if mail_cfg is None and not mail_problems:
+        print("mail: not configured")
+    elif mail_cfg is not None and token:
+        print(f"mail: on, sending as {mail_cfg.sender}")
+    else:
+        print("mail: off")
+        for problem in mail_problems:
+            print(f"  WARNING: {problem}")
+            problems += 1
+        if mail_cfg is not None:
+            # The service refuses to enable mail without the token: without it
+            # a trusted caller is any loopback peer without forwarding headers.
+            print("  WARNING: AUTH_SERVICE_TOKEN is not set; mail stays off until it is")
+            problems += 1
     brand, brand_problems = server.brand()
     print(f"browser page: {brand['name']}, accent {brand['accent']}, "
           f"logo {brand['logo'] or '(none)'}, link {brand['url'] or '(none)'}")
@@ -215,6 +242,235 @@ def apple_secret(args: argparse.Namespace) -> int:
     return 0
 
 
+def _json_body(text: str) -> dict:
+    try:
+        body = json.loads(text)
+    except ValueError:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _mail_service_problem(r: dict, url: str) -> str:
+    """One line saying what to fix, for a reply other than the expected one."""
+    status = r["status"]
+    if status == 0:
+        return f"the service is unreachable at {url} ({r['body']}); is `mudauth serve` running?"
+    if status == 403:
+        return ("the service refused this caller (403); AUTH_SERVICE_TOKEN here must match the "
+                "running service's, and mail-test must run on the service's host")
+    if status == 429:
+        return "the service's hourly limit (MAIL_MAX_PER_HOUR) is reached; try again later"
+    if status == 503:
+        return "mail is not enabled on the running service; run `mudauth check` to see why"
+    if status == 400:
+        reason = _json_body(r["body"]).get("error")
+        return f"the service refused the address: {reason or 'no reason given'}"
+    return f"unexpected reply {status} from the service at {url}"
+
+
+def mail_test(args: argparse.Namespace) -> int:
+    try:
+        _apply_env_file(args)
+    except ValueError as exc:
+        print(f"[auth] configuration error: {exc}", file=sys.stderr)
+        return 2
+    url = _service_url()
+    message = {
+        "to": args.address,
+        "subject": "mudauth test message",
+        "text": "This is a test message from mudauth's mail-test command. "
+                "If it arrived, mudauth can send mail.\n",
+    }
+    r = client.request("POST", "/mail/send", json.dumps(message), base_url=url, timeout=10)
+    # The reply may carry a code; it is never printed, though this message asks for none.
+    mail_id = _json_body(r["body"]).get("id") if r["status"] == 202 else None
+    if not isinstance(mail_id, str) or not mail_id:
+        if r["status"] == 202:
+            print(f"mail-test: the service at {url} accepted the message but returned no id",
+                  file=sys.stderr)
+        else:
+            print(f"mail-test: {_mail_service_problem(r, url)}", file=sys.stderr)
+        return 1
+
+    deadline = time.monotonic() + MAIL_TEST_WAIT_SECONDS
+    while True:
+        r = client.request("GET", f"/mail/result?id={quote(mail_id)}", base_url=url, timeout=10)
+        if r["status"] == 200:
+            status = _json_body(r["body"]).get("status")
+            if status == "sent":
+                print(f"mail-test: sent; Google accepted the message for {args.address}. "
+                      "Check that inbox, spam folder included.")
+                return 0
+            if status == "failed":
+                print("mail-test: the message failed to send; the service's log has Google's "
+                      "status and error code", file=sys.stderr)
+                return 1
+        elif r["status"] == 404:
+            print("mail-test: the service no longer knows this message; was it restarted?",
+                  file=sys.stderr)
+            return 1
+        else:
+            print(f"mail-test: {_mail_service_problem(r, url)}", file=sys.stderr)
+            return 1
+        if time.monotonic() >= deadline:
+            print(f"mail-test: still pending after {MAIL_TEST_WAIT_SECONDS} seconds; "
+                  "check the service's log", file=sys.stderr)
+            return 1
+        time.sleep(MAIL_TEST_POLL_SECONDS)
+
+
+_AUTHORIZE_PAGE = b"mudauth received Google's answer. You can close this window.\n"
+
+
+class _RedirectServer(ThreadingHTTPServer):
+    """Keeps the query of the first redirect to ``/``."""
+
+    def __init__(self, *args) -> None:
+        super().__init__(*args)
+        self.query: dict[str, list[str]] | None = None
+        self.received = threading.Event()
+        self._lock = threading.Lock()
+
+    def take(self, query: dict[str, list[str]]) -> None:
+        with self._lock:
+            if self.query is None:
+                self.query = query
+                self.received.set()
+
+
+class _RedirectHandler(BaseHTTPRequestHandler):
+    # A browser may open a connection it never uses; do not let it hold a thread.
+    timeout = 10
+
+    def do_GET(self) -> None:
+        url = urlsplit(self.path)
+        if url.path != "/":
+            self._reply(404, b"Not found.\n")
+            return
+        self._reply(200, _AUTHORIZE_PAGE)
+        self.server.take(parse_qs(url.query))
+
+    def _reply(self, status: int, body: bytes) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args) -> None:
+        # The default log line is the request line, which carries the code.
+        pass
+
+
+def mail_authorize(args: argparse.Namespace) -> int:
+    try:
+        _apply_env_file(args)
+    except ValueError as exc:
+        print(f"[auth] configuration error: {exc}", file=sys.stderr)
+        return 2
+    client_id = os.environ.get("MAIL_GMAIL_CLIENT_ID", "")
+    client_secret = os.environ.get("MAIL_GMAIL_CLIENT_SECRET", "")
+    missing = [name for name, value in (("MAIL_GMAIL_CLIENT_ID", client_id),
+                                        ("MAIL_GMAIL_CLIENT_SECRET", client_secret)) if not value]
+    for name in missing:
+        print(f"mail-authorize: {name} is not set", file=sys.stderr)
+    if missing:
+        return 2
+    if not 0 <= args.port <= 65535:
+        print("mail-authorize: --port must be 0..65535", file=sys.stderr)
+        return 2
+
+    try:
+        httpd = _RedirectServer(("127.0.0.1", args.port), _RedirectHandler)
+    except OSError as exc:
+        print(f"mail-authorize: cannot listen on 127.0.0.1:{args.port}: {exc.strerror or exc}",
+              file=sys.stderr)
+        return 1
+    serving = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1},
+                               name="mudauth-authorize", daemon=True)
+    serving.start()
+    try:
+        # Google's loopback example has no path, and the exchange must repeat
+        # the redirect_uri exactly.
+        redirect_uri = f"http://127.0.0.1:{httpd.server_address[1]}"
+        state = secrets.token_urlsafe(32)
+        # 64 bytes give 86 characters, all in PKCE's allowed set and inside 43-128.
+        verifier = secrets.token_urlsafe(64)
+        challenge = base64.urlsafe_b64encode(
+            hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+        consent = mail.GMAIL_AUTH_URL + "?" + urlencode({
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": mail.GMAIL_SCOPE,
+            "access_type": "offline",
+            "prompt": "consent",
+            "state": state,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        })
+        print("Open this URL in a browser on this machine, signed in as the account that "
+              "sends the mail, and allow access:")
+        print(consent)
+        print(f"On a remote host, forward the port first (ssh -L {httpd.server_address[1]}:"
+              f"127.0.0.1:{httpd.server_address[1]} <host>) and open the URL locally.")
+        print(f"Waiting up to {MAIL_AUTHORIZE_WAIT_SECONDS} seconds for the redirect to "
+              f"{redirect_uri} ...", flush=True)
+        httpd.received.wait(MAIL_AUTHORIZE_WAIT_SECONDS)
+        query = httpd.query
+    finally:
+        httpd.shutdown()
+        serving.join()
+        httpd.server_close()
+
+    if query is None:
+        print(f"mail-authorize: no redirect arrived within {MAIL_AUTHORIZE_WAIT_SECONDS} seconds",
+              file=sys.stderr)
+        return 1
+
+    def first(name: str) -> str:
+        return query.get(name, [""])[0]
+
+    if not hmac.compare_digest(first("state").encode(), state.encode()):
+        print("mail-authorize: the redirect's state does not match; nothing was exchanged",
+              file=sys.stderr)
+        return 1
+    if first("error"):
+        print(f"mail-authorize: Google answered with an error: "
+              f"{mail._machine_code(first('error')) or '(unreadable)'}", file=sys.stderr)
+        return 1
+    if not first("code"):
+        print("mail-authorize: the redirect carried no code", file=sys.stderr)
+        return 1
+
+    form = urlencode({
+        "code": first("code"),
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "redirect_uri": redirect_uri,
+        "grant_type": "authorization_code",
+        "code_verifier": verifier,
+    }).encode()
+    status, reply = mail._post("code exchange", mail.GMAIL_TOKEN_URL, form,
+                               {"Content-Type": "application/x-www-form-urlencoded"})
+    if not status:
+        print("mail-authorize: Google's token endpoint could not be reached", file=sys.stderr)
+        return 1
+    if not 200 <= status < 300:
+        code = mail._machine_code(reply.get("error") if isinstance(reply, dict) else None)
+        print(f"mail-authorize: Google refused the code exchange: {status} {code}".rstrip(),
+              file=sys.stderr)
+        return 1
+    refresh = reply.get("refresh_token") if isinstance(reply, dict) else None
+    if not isinstance(refresh, str) or not refresh:
+        print("mail-authorize: Google's reply carried no refresh token; run mail-authorize again",
+              file=sys.stderr)
+        return 1
+    print(f"MAIL_GMAIL_REFRESH_TOKEN={refresh}")
+    print("Put that line in the env file mudauth serve reads, then restart it.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="mudauth", description="Stateless OAuth/OIDC sign-in broker for MUDs")
     ap.add_argument("--version", action="version", version=f"mudauth {__version__}")
@@ -236,6 +492,18 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("--p8", required=True, help="path to AuthKey_<KID>.p8")
     a.add_argument("--days", type=int, default=180)
     a.set_defaults(func=apple_secret)
+
+    m = sub.add_parser("mail-test", help="send one test message through the running service")
+    m.add_argument("address", help="where to send the test message")
+    m.add_argument("--env-file")
+    m.set_defaults(func=mail_test)
+
+    g = sub.add_parser("mail-authorize",
+                       help="run Google's one-time consent and print MAIL_GMAIL_REFRESH_TOKEN")
+    g.add_argument("--env-file")
+    g.add_argument("--port", type=int, default=0,
+                   help="loopback port for Google's redirect (default: a free port)")
+    g.set_defaults(func=mail_authorize)
 
     args = ap.parse_args(argv)
     return args.func(args)
