@@ -160,8 +160,10 @@ verifies them; it has no store to keep them in.
   exception type rather than its text, so a malformed token cannot reach the game's log
   either. See [deploy.md](deploy.md) for the required migration order — the service must
   not start requiring the token before the game is sending it.
-- **Confidential client only:** there is no native-capture or client-driven flow, so
-  no PKCE. The `client_secret` is used server-side and never leaves the service.
+- **Confidential client only:** sign-in has no native-capture or client-driven flow,
+  so it uses no PKCE. The `client_secret` is used server-side and never leaves the
+  service. `mudauth mail-authorize`, a one-time operator command, does use PKCE
+  against Google.
 - **Secrets:** provider `client_secret`s live only in the service's environment, never
   in the game's code and never sent to clients.
 - **Logging:** the service redacts query strings and UUIDs from its own request log,
@@ -177,19 +179,20 @@ verifies them; it has no store to keep them in.
   the recorded origin and the provider, so a hijack attempt can be told apart from a
   player moving from wifi to cellular. The nonce is never logged: it is a live
   credential.
-- **Mail:** `/mail/send` and `/mail/result` answer only the trusted loopback caller,
-  and mail turns on only when `AUTH_SERVICE_TOKEN` is set, so that caller is always a
+- **Mail:** `/mail/send` and `/mail/result` answer only the trusted loopback caller, and
+  mail turns on only when `AUTH_SERVICE_TOKEN` is set, so that caller is always a
   loopback peer with no forwarding header and a matching `X-Auth-Service-Token`. The
-  check runs first on both endpoints, before the body is parsed or the id checked,
-  and before the service says whether mail is on, so any other caller gets the same 403
-  and learns nothing. A proxy that maps a prefix to the service root forwards `/mail/`
-  like any other path. The trusted-caller rule refuses such a request: it arrives with
-  a forwarding header, and the caller does not hold the token. Each refusal logs one `[auth][security]` line with
-  the peer and the claimed origin, never the body, the query or the token. Each send
-  logs the recipient's domain and the outcome (`sent` or `failed`); a failure also
-  logs Google's HTTP status and machine-readable error code, such as `invalid_grant`.
-  The service never logs the full address, the subject, the body, a code, the refresh
-  token, an access token, the client secret, or Google's free-text error messages.
+  check runs first on both endpoints, before the body is parsed or the id checked, and
+  before the service says whether mail is on, so any other caller gets the same 403 and
+  learns nothing. A proxy that maps a prefix to the service root forwards `/mail/` like
+  any other path. The trusted-caller rule refuses such a request: it arrives with a
+  forwarding header, and the caller does not hold the token. Each refusal logs one
+  `[auth][security]` line with the peer and the claimed origin, never the body, the
+  query or the token. Each send logs the recipient's domain and the outcome (`sent` or
+  `failed`); a failure also logs Google's HTTP status and machine-readable error code,
+  such as `invalid_grant`. The service never logs the full address, the subject, the
+  body, a code, the refresh token, an access token, the client secret, or Google's
+  free-text error messages.
 - **Passwords:** if the game keeps a password flow alongside this one, it should require
   TLS for it. That is the game's concern; `mudauth` never sees a password.
 
@@ -311,9 +314,9 @@ that are not a JSON object, are read as empty and answer 400.
 
 | Field | Rule |
 |-------|------|
-| `to` | One plain address: at most 254 characters, exactly one `@` with text on both sides, and no whitespace, control character, `,`, `<`, `>`, `"` or `'` |
-| `subject` | 1 to 200 characters, no control characters |
-| `text` | The message body: 1 to 8000 characters |
+| `to` | One plain ASCII address of at most 254 characters: a local part of letters, digits, dots and ``!#$%&*+/=?^_`{\|}~-``, then `@`, then a domain of two or more labels of letters, digits and `-` separated by dots. Quotes, comments, `[...]` domain literals, whitespace, control characters and non-ASCII characters are refused |
+| `subject` | 1 to 200 characters, with no control character (C0 or C1, such as NEL), lone surrogate, line separator (U+2028) or paragraph separator (U+2029) |
+| `text` | The message body: 1 to 8000 characters. Line breaks are allowed; lone surrogates are not |
 | `code_digits` | Optional. A whole number from 4 to 12. When set, `text` must contain the literal marker `{code}` |
 
 With `code_digits`, the service draws a numeric code of that many digits from Python's
@@ -333,10 +336,10 @@ The checks run in this order, and the first that fails decides the answer:
 | 202 | `{"id":"<uuid>","code":"042917"}` | Accepted; `code` is `null` without `code_digits` |
 
 A 202 means the message was accepted. The service sends it on a worker thread and
-answers at once, so poll `/mail/result` for the outcome. A refused request does not count toward the hourly limit;
-an accepted one does, even if Google later refuses it. The count is kept in memory and
-starts again from zero when the service restarts. The service does not retry a
-failed send.
+answers at once, so poll `/mail/result` for the outcome. A refused request does not
+count toward the hourly limit; an accepted one does, even if Google later refuses it.
+The count is kept in memory and starts again from zero when the service restarts. The
+service does not retry a failed send.
 
 ### `GET /mail/result?id=`
 

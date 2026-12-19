@@ -372,9 +372,17 @@ path. The trusted-caller rule refuses such a request with 403: it arrives with a
 forwarding header, and the caller does not hold the token.
 
 Gmail sends as the mailbox that gave consent. `MAIL_FROM` must be that mailbox's
-address or one of its "Send mail as" addresses.
+address or one of its "Send mail as" addresses. It holds exactly one address, with or
+without a display name, such as `Example MUD <noreply@mud.example>`.
 
 ### Set up the Google project
+
+Use a separate Google Cloud project just for mail. In a project of its own, any of the
+three audiences in step 3 (Internal, Personal, or External with publishing status In
+production) is safe. If you reuse the project that already serves Google sign-in, its
+audience must stay **External** with publishing status **In production**. The audience
+applies to the whole project: **Internal** would stop players outside your organization
+from signing in, and **Personal** can only be chosen when a project is created.
 
 1. In the Google Cloud console, select or create a project, open the API Library,
    find **Gmail API** and click **Enable**
@@ -471,6 +479,10 @@ file, and restart the service.
   `[auth] mail: token refresh failed: <status> <code>` or
   `[auth] mail: send failed: <status> <code>`. If Google cannot be reached, only the
   error's class name.
+- A token reply that holds no access token:
+  `[auth] mail: token reply <status> had no access token`.
+- An unexpected error while sending: `[auth] mail: send raised <Class>`, with only the
+  exception's class name.
 - A refused caller: `[auth][security] mail-send: refused — peer=<peer> claimed=<origin>`
   (or `mail-result`), with the peer address and the claimed origin.
 - At startup: each missing or invalid `MAIL_*` setting by name, never its value, and

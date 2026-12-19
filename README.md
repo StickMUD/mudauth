@@ -119,14 +119,13 @@ at startup — but see [docs/deploy.md](docs/deploy.md) for the order to turn it
 taking logins down.
 
 The `/mail/` endpoints answer only that trusted caller: a loopback peer with no
-forwarding header and a matching `X-Auth-Service-Token`. Mail never turns on without
-the token. Every other caller gets 403 before any other check, whether mail is on or
-not, and the refusal is logged as an `[auth][security]` line. A proxy that maps a
-prefix to the service root forwards `/mail/` like any other path. The trusted-caller
-rule refuses such a request: it arrives with a forwarding header, and the caller does
-not hold the token. The mail log
-records the recipient's domain and the outcome, never the full address, the subject,
-the body, a code or a token.
+forwarding header and a matching `X-Auth-Service-Token`. Mail never turns on without the
+token. Every other caller gets 403 before any other check, whether mail is on or not,
+and the refusal is logged as an `[auth][security]` line. A proxy that maps a prefix to
+the service root forwards `/mail/` like any other path. The trusted-caller rule refuses
+such a request: it arrives with a forwarding header, and the caller does not hold the
+token. The mail log records the recipient's domain and the outcome, never the full
+address, the subject, the body, a code or a token.
 
 Both shipped proxy configs turn access logging off for `/auth/`, because the request
 line carries the nonce and the authorization code. Report vulnerabilities per
