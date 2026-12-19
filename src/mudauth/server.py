@@ -20,6 +20,12 @@ GET  /auth/callback       → code→token→profile (Steam: OpenID 2.0
 GET  /auth/token-poll     → {"status":"pending"} |
                             {"provider":..,"provider_id":..,"username":..}
 POST /auth/login-cancel   → drop a pending nonce
+POST /mail/send           → {"id":..,"code":..}; sends one message on a worker
+                            thread when mail is configured
+GET  /mail/result?id=     → {"status":"pending"|"sent"|"failed"}
+
+The two /mail/ endpoints answer only the trusted loopback caller (the rule
+below); anyone else gets 403 whether mail is configured or not.
 
 Security model (adapted from MUDdown's auth.ts for loopback):
   * random per-flow ``state`` (CSRF), unknown/expired states rejected;
@@ -54,7 +60,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, providers
+from . import __version__, mail, providers
 from .providers import ProviderConfig
 
 # ── Configuration ─────────────────────────────────────────────────────────────
@@ -480,6 +486,7 @@ class AuthHandler(BaseHTTPRequestHandler):
     # Injected by make_server()
     configs: ClassVar[dict[str, ProviderConfig]] = {}
     flow: _State = None  # type: ignore[assignment]
+    mailer: ClassVar[mail.Mailer | None] = None
 
     # Quieter logging: route through print so it lands in the service log.
     # The raw request line carries live credentials (?code=, ?nonce=, Steam's
@@ -505,6 +512,8 @@ class AuthHandler(BaseHTTPRequestHandler):
             self._token_poll(q)
         elif url.path == "/auth/healthz":
             self._json(200, {"ok": True})
+        elif url.path == "/mail/result":
+            self._mail_result(q)
         else:
             self._json(404, {"error": "not found"})
 
@@ -512,6 +521,8 @@ class AuthHandler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         if url.path == "/auth/login-cancel":
             self._login_cancel()
+        elif url.path == "/mail/send":
+            self._mail_send()
         else:
             self._json(404, {"error": "not found"})
 
@@ -567,6 +578,7 @@ class AuthHandler(BaseHTTPRequestHandler):
             {
                 "providers": sorted(self.configs.keys()),
                 "public_base": _public_base(),
+                "mail": AuthHandler.mailer is not None,
             },
         )
 
@@ -812,6 +824,60 @@ class AuthHandler(BaseHTTPRequestHandler):
                 cancelled += 1
         self._json(200, {"cancelled": cancelled})
 
+    # ── /mail/send and /mail/result ───────────────────────────────────────
+
+    def _refuse_mail(self, endpoint: str) -> None:
+        """403 for anyone but the trusted loopback caller, with one log line.
+
+        The line carries the addresses only: never the body, the query or
+        the token.
+        """
+        peer = self.client_address[0] if self.client_address else None
+        claimed = _client_ip(self)
+        _log(f"[auth][security] {endpoint}: refused — peer={peer} claimed={claimed}")
+        self._json(403, {"error": "forbidden"})
+
+    def _mail_send(self) -> None:
+        trusted = _is_trusted_loopback(self)
+        # Read the body even from a caller about to be refused: closing a
+        # socket with unread input can reset the connection, and the caller
+        # would see a reset in place of the 403.
+        body = self._read_json_body()
+        if not trusted:
+            self._refuse_mail("mail-send")
+            return
+        mailer = AuthHandler.mailer
+        if mailer is None:
+            self._json(503, {"error": "mail is not enabled"})
+            return
+        status, payload = mailer.submit(
+            body.get("to"), body.get("subject"), body.get("text"), body.get("code_digits")
+        )
+        self._json(status, payload)
+
+    def _mail_result(self, q: dict) -> None:
+        if not _is_trusted_loopback(self):
+            self._refuse_mail("mail-result")
+            return
+        mailer = AuthHandler.mailer
+        if mailer is None:
+            self._json(503, {"error": "mail is not enabled"})
+            return
+        ids = q.get("id", [])
+        mail_id = ids[0] if len(ids) == 1 else ""
+        try:
+            canonical = str(uuid.UUID(mail_id))
+        except ValueError:
+            canonical = None
+        if canonical is None or canonical != mail_id:
+            self._json(400, {"error": "bad id"})
+            return
+        status = mailer.result(mail_id)
+        if status is None:
+            self._json(404, {"error": "unknown id"})
+            return
+        self._json(200, {"status": status})
+
 
 _DECLINED_TITLE = "Sign-in cancelled"
 
@@ -952,9 +1018,14 @@ def make_server(host: str, port: int) -> ThreadingHTTPServer:
     token = _configure_auth_service_token()
     configs = _load_provider_configs()
     flow = _State()
+    mail_cfg, mail_problems = mail.load_config()
 
     AuthHandler.configs = configs
     AuthHandler.flow = flow
+    # Without the token, a trusted caller is only a loopback peer without
+    # forwarding headers, which a proxy misconfiguration can make of anyone.
+    # Set every time, never left over: the attribute lives on the class.
+    AuthHandler.mailer = mail.Mailer(mail_cfg) if mail_cfg is not None and token else None
 
     httpd = ThreadingHTTPServer((host, port), AuthHandler)
     # The port actually bound -- not the requested `port`, which is 0 on an
@@ -976,6 +1047,9 @@ def make_server(host: str, port: int) -> ThreadingHTTPServer:
         while True:
             time.sleep(60)
             flow.sweep()
+            mailer = AuthHandler.mailer
+            if mailer is not None:
+                mailer.sweep()
 
     threading.Thread(target=_janitor, daemon=True).start()
     if not token:
@@ -989,10 +1063,18 @@ def make_server(host: str, port: int) -> ThreadingHTTPServer:
         )
     for problem in brand()[1]:
         _log(f"[auth] {problem}")
+    for problem in mail_problems:
+        _log(f"[auth] mail: {problem}")
+    if mail_cfg is not None and not token:
+        _log(
+            "[auth] mail: the MAIL_* settings are complete, but mail stays off "
+            "until AUTH_SERVICE_TOKEN is set"
+        )
     _log(
         f"[auth] mudauth {__version__} on {host}:{bound_port} — "
         f"providers: {sorted(configs.keys()) or '(none configured)'} — "
         f"trusted proxy hops: {hops} — "
-        f"auth service token: {'configured' if token else 'NOT SET'}"
+        f"auth service token: {'configured' if token else 'NOT SET'} — "
+        f"mail: {'on' if AuthHandler.mailer is not None else 'off'}"
     )
     return httpd

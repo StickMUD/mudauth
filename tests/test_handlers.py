@@ -24,9 +24,10 @@ import unittest
 import unittest.mock
 import urllib.error
 import urllib.request
+import uuid
 from urllib.parse import parse_qs, quote, urlparse
 
-from mudauth import providers, server
+from mudauth import mail, providers, server
 from mudauth.providers import ProviderConfig, ProviderUser
 
 
@@ -1510,6 +1511,407 @@ class AuthServiceTokenConfigTest(unittest.TestCase):
                 self.assertNotIn("[::1]:0", banner)
         finally:
             self._serve_and_close(httpd)
+
+
+_MAIL_CONFIG = mail.MailConfig(
+    client_id="cid",
+    client_secret="csecret",
+    refresh_token="rtoken",
+    sender="Example MUD <noreply@mud.example>",
+    max_per_hour=3,
+)
+
+_MESSAGE = {
+    "to": "player@mud.example",
+    "subject": "Your Example MUD code",
+    "text": "Your code is {code}.",
+    "code_digits": 8,
+}
+
+
+class MailHandlerTest(unittest.TestCase):
+    """/mail/send and /mail/result on a real server, with a fake sender."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._orig_configs = server.AuthHandler.configs
+        cls._orig_flow = server.AuthHandler.flow
+        cls._orig_mailer = server.AuthHandler.mailer
+        server.AuthHandler.configs = {
+            "github": ProviderConfig("cid", "secret", "http://cb/auth/callback"),
+        }
+        server.AuthHandler.flow = server._State()
+
+        cls.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.AuthHandler)
+        cls.port = cls.httpd.server_address[1]
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.base = f"http://127.0.0.1:{cls.port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        server.AuthHandler.configs = cls._orig_configs
+        server.AuthHandler.flow = cls._orig_flow
+        server.AuthHandler.mailer = cls._orig_mailer
+
+    def setUp(self):
+        # A fresh mailer per test, so the hourly cap and the recorded sends
+        # start from nothing every time.
+        self.sent = []
+
+        def fake_send(cfg, to, subject, text):
+            self.sent.append((to, subject, text))
+            return True
+
+        server.AuthHandler.mailer = mail.Mailer(_MAIL_CONFIG, send=fake_send)
+
+    def _request(self, method, path, data=None, token=None, headers=None):
+        all_headers = dict(headers or {})
+        if data is not None:
+            all_headers["Content-Type"] = "application/json"
+        if token is not None:
+            all_headers[server.AUTH_SERVICE_TOKEN_HEADER] = token
+        req = urllib.request.Request(
+            self.base + path, data=data, headers=all_headers, method=method
+        )
+        try:
+            with _opener().open(req) as r:
+                return r.status, json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read().decode())
+
+    def post(self, path, payload, token=None, headers=None):
+        return self._request("POST", path, json.dumps(payload).encode(), token, headers)
+
+    def post_raw(self, path, data, token=None):
+        return self._request("POST", path, data, token)
+
+    def get(self, path, token=None, headers=None):
+        return self._request("GET", path, None, token, headers)
+
+    def _wait_for_result(self, mail_id, token):
+        """Poll until the send leaves "pending", for up to two seconds."""
+        deadline = time.monotonic() + 2
+        while True:
+            status, body = self.get(f"/mail/result?id={mail_id}", token=token)
+            if body.get("status") != "pending" or time.monotonic() > deadline:
+                return status, body
+            time.sleep(0.02)
+
+    # ── /auth/providers ───────────────────────────────────────────────────
+
+    def test_providers_reports_mail_on(self):
+        status, body = self.get("/auth/providers")
+        self.assertEqual(status, 200)
+        self.assertIs(body["mail"], True)
+
+    def test_providers_reports_mail_off(self):
+        server.AuthHandler.mailer = None
+        status, body = self.get("/auth/providers")
+        self.assertEqual(status, 200)
+        self.assertIs(body["mail"], False)
+        self.assertEqual(body["providers"], ["github"])
+
+    # ── /mail/send and /mail/result ───────────────────────────────────────
+
+    def test_a_trusted_send_is_202_and_then_sent(self):
+        with _token("tok"):
+            status, body = self.post("/mail/send", _MESSAGE, token="tok")
+            self.assertEqual(status, 202)
+            self.assertRegex(body["code"], r"^\d{8}$")
+            self.assertEqual(body["id"], str(uuid.UUID(body["id"])))
+            status, result = self._wait_for_result(body["id"], "tok")
+        self.assertEqual((status, result), (200, {"status": "sent"}))
+        self.assertEqual(
+            self.sent,
+            [("player@mud.example", "Your Example MUD code", f"Your code is {body['code']}.")],
+        )
+
+    def test_a_send_without_the_token_is_403(self):
+        with _token("tok"):
+            status, body = self.post("/mail/send", _MESSAGE)
+        self.assertEqual((status, body), (403, {"error": "forbidden"}))
+        self.assertEqual(self.sent, [])
+
+    def test_a_send_with_a_wrong_token_is_403(self):
+        with _token("tok"):
+            status, body = self.post("/mail/send", _MESSAGE, token="tok-wrong")
+        self.assertEqual((status, body), (403, {"error": "forbidden"}))
+        self.assertEqual(self.sent, [])
+
+    def test_a_send_through_a_proxy_is_403_even_with_the_token(self):
+        # The right token, riding through a proxy that maps a prefix to the
+        # service root: the forwarding header marks it as not the game.
+        with _token("tok"):
+            status, body = self.post(
+                "/mail/send", _MESSAGE, token="tok",
+                headers={"X-Forwarded-For": "203.0.113.9"},
+            )
+        self.assertEqual((status, body), (403, {"error": "forbidden"}))
+        self.assertEqual(self.sent, [])
+
+    def test_a_result_poll_through_a_proxy_is_403_even_with_the_token(self):
+        with _token("tok"):
+            status, body = self.post("/mail/send", _MESSAGE, token="tok")
+            self.assertEqual(status, 202)
+            status, result = self.get(
+                f"/mail/result?id={body['id']}", token="tok",
+                headers={"X-Forwarded-For": "203.0.113.9"},
+            )
+        self.assertEqual((status, result), (403, {"error": "forbidden"}))
+
+    def test_mail_not_enabled_is_503_for_a_trusted_caller(self):
+        server.AuthHandler.mailer = None
+        with _token("tok"):
+            send = self.post("/mail/send", _MESSAGE, token="tok")
+            result = self.get(f"/mail/result?id={uuid.uuid4()}", token="tok")
+        self.assertEqual(send, (503, {"error": "mail is not enabled"}))
+        self.assertEqual(result, (503, {"error": "mail is not enabled"}))
+
+    def test_mail_not_enabled_is_still_403_for_anyone_else(self):
+        # The trusted check comes first, so an outsider cannot tell whether
+        # mail is configured at all.
+        server.AuthHandler.mailer = None
+        with _token("tok"):
+            send = self.post("/mail/send", _MESSAGE)
+            result = self.get(f"/mail/result?id={uuid.uuid4()}")
+            proxied = self.post(
+                "/mail/send", _MESSAGE, token="tok",
+                headers={"X-Forwarded-For": "203.0.113.9"},
+            )
+        for answer in (send, result, proxied):
+            self.assertEqual(answer, (403, {"error": "forbidden"}))
+
+    def test_a_bad_message_is_400(self):
+        with _token("tok"):
+            status, body = self.post("/mail/send", {**_MESSAGE, "to": "nope"}, token="tok")
+        self.assertEqual(status, 400)
+        self.assertEqual(body, {"error": "to must be one address"})
+        self.assertEqual(self.sent, [])
+
+    def test_a_body_that_is_not_json_is_400(self):
+        with _token("tok"):
+            for data in (b"not json", b"[1, 2]", b"\xff\xfe"):
+                status, body = self.post_raw("/mail/send", data, token="tok")
+                self.assertEqual(status, 400, data)
+                self.assertIn("error", body)
+        self.assertEqual(self.sent, [])
+
+    def test_over_the_cap_is_429(self):
+        with _token("tok"):
+            for _ in range(_MAIL_CONFIG.max_per_hour):
+                status, _body = self.post("/mail/send", _MESSAGE, token="tok")
+                self.assertEqual(status, 202)
+            status, body = self.post("/mail/send", _MESSAGE, token="tok")
+        self.assertEqual((status, body), (429, {"error": "hourly limit reached"}))
+
+    def test_a_result_for_an_unknown_id_is_404(self):
+        with _token("tok"):
+            status, body = self.get(f"/mail/result?id={uuid.uuid4()}", token="tok")
+        self.assertEqual((status, body), (404, {"error": "unknown id"}))
+
+    def test_a_result_id_that_is_no_uuid_is_400(self):
+        good = str(uuid.uuid4())
+        queries = (
+            "",
+            "?id=",
+            "?id=nope",
+            f"?id={good.upper()}",
+            f"?id={good.replace('-', '')}",
+            f"?id=%7B{good}%7D",
+            f"?id=urn:uuid:{good}",
+            f"?id={good}&id={good}",
+        )
+        with _token("tok"):
+            for query in queries:
+                status, body = self.get(f"/mail/result{query}", token="tok")
+                self.assertEqual((status, body), (400, {"error": "bad id"}), query)
+
+    def test_the_old_paths_do_not_reach_mail(self):
+        with _token("tok"):
+            send = self.post("/auth/mail/send", _MESSAGE, token="tok")
+            result = self.get(f"/auth/mail/result?id={uuid.uuid4()}", token="tok")
+        self.assertEqual(send, (404, {"error": "not found"}))
+        self.assertEqual(result, (404, {"error": "not found"}))
+        self.assertEqual(self.sent, [])
+
+    def test_the_service_log_holds_no_address_text_or_code(self):
+        out = io.StringIO()
+        with _token("tok"), contextlib.redirect_stdout(out):
+            status, body = self.post("/mail/send", _MESSAGE, token="tok")
+            self.assertEqual(status, 202)
+            status, result = self._wait_for_result(body["id"], "tok")
+            self.assertEqual(result, {"status": "sent"})
+            # The worker logs its outcome just after recording it, so wait
+            # for that line too rather than racing it out of the capture.
+            deadline = time.monotonic() + 2
+            while "domain=" not in out.getvalue() and time.monotonic() < deadline:
+                time.sleep(0.02)
+        log = out.getvalue()
+        self.assertIn("domain=mud.example", log)
+        for secret in (
+            _MESSAGE["to"], _MESSAGE["subject"], "Your code is", body["code"], body["id"], "tok",
+        ):
+            self.assertNotIn(secret, log)
+
+    def test_a_refused_send_logs_one_line_and_not_the_body(self):
+        out = io.StringIO()
+        with _token("tok"), contextlib.redirect_stdout(out):
+            status, _body = self.post(
+                "/mail/send", _MESSAGE, token="tok",
+                headers={"X-Forwarded-For": "203.0.113.9"},
+            )
+        self.assertEqual(status, 403)
+        log = out.getvalue()
+        refused = [line for line in log.splitlines() if "[auth][security]" in line]
+        self.assertEqual(
+            refused,
+            ["[auth][security] mail-send: refused — peer=127.0.0.1 claimed=203.0.113.9"],
+        )
+        for secret in (_MESSAGE["to"], _MESSAGE["subject"], _MESSAGE["text"], "tok"):
+            self.assertNotIn(secret, log)
+
+    def test_a_refused_result_poll_logs_one_line_and_not_the_id(self):
+        mail_id = str(uuid.uuid4())
+        out = io.StringIO()
+        with _token("tok"), contextlib.redirect_stdout(out):
+            status, _body = self.get(f"/mail/result?id={mail_id}", token="tok-wrong")
+        self.assertEqual(status, 403)
+        log = out.getvalue()
+        refused = [line for line in log.splitlines() if "[auth][security]" in line]
+        self.assertEqual(
+            refused,
+            ["[auth][security] mail-result: refused — peer=127.0.0.1 claimed=127.0.0.1"],
+        )
+        self.assertNotIn(mail_id, log)
+        self.assertNotIn("tok-wrong", log)
+
+
+_FULL_MAIL_ENV = {
+    "MAIL_GMAIL_CLIENT_ID": "mail-client-id-value",
+    "MAIL_GMAIL_CLIENT_SECRET": "mail-client-secret-value",
+    "MAIL_GMAIL_REFRESH_TOKEN": "mail-refresh-token-value",
+    "MAIL_FROM": "noreply@mud.example",
+}
+
+
+class MailStartupTest(unittest.TestCase):
+    """make_server() turns mail on only with a full config and the token."""
+
+    def setUp(self):
+        # make_server() writes module and class state; put all of it back.
+        saved = (
+            server._TRUSTED_PROXY_HOPS,
+            server._AUTH_SERVICE_TOKEN,
+            server.AuthHandler.configs,
+            server.AuthHandler.flow,
+            server.AuthHandler.mailer,
+        )
+
+        def restore():
+            (
+                server._TRUSTED_PROXY_HOPS,
+                server._AUTH_SERVICE_TOKEN,
+                server.AuthHandler.configs,
+                server.AuthHandler.flow,
+                server.AuthHandler.mailer,
+            ) = saved
+
+        self.addCleanup(restore)
+
+    def _start(self, env):
+        out = io.StringIO()
+        with (
+            unittest.mock.patch.dict(os.environ, env, clear=True),
+            contextlib.redirect_stdout(out),
+        ):
+            httpd = server.make_server("127.0.0.1", 0)
+        self.addCleanup(AuthServiceTokenConfigTest._serve_and_close, httpd)
+        return out.getvalue().splitlines()
+
+    @staticmethod
+    def _banner(lines):
+        return next(line for line in lines if f"mudauth {server.__version__} on " in line)
+
+    def _assert_no_secret_values(self, lines):
+        for value in _FULL_MAIL_ENV.values():
+            for line in lines:
+                self.assertNotIn(value, line)
+
+    def test_full_mail_config_and_a_token_turn_mail_on(self):
+        lines = self._start({**_FULL_MAIL_ENV, "AUTH_SERVICE_TOKEN": "tok"})
+        self.assertIsInstance(server.AuthHandler.mailer, mail.Mailer)
+        self.assertTrue(self._banner(lines).endswith(" — mail: on"))
+        self.assertEqual([line for line in lines if line.startswith("[auth] mail:")], [])
+        self._assert_no_secret_values(lines)
+
+    def test_full_mail_config_without_a_token_leaves_mail_off_and_says_why(self):
+        lines = self._start(dict(_FULL_MAIL_ENV))
+        self.assertIsNone(server.AuthHandler.mailer)
+        mail_lines = [line for line in lines if line.startswith("[auth] mail:")]
+        self.assertEqual(len(mail_lines), 1)
+        self.assertIn("AUTH_SERVICE_TOKEN", mail_lines[0])
+        self.assertTrue(self._banner(lines).endswith(" — mail: off"))
+        self._assert_no_secret_values(lines)
+
+    def test_no_mail_config_logs_nothing_about_problems(self):
+        lines = self._start({"AUTH_SERVICE_TOKEN": "tok"})
+        self.assertIsNone(server.AuthHandler.mailer)
+        banner = self._banner(lines)
+        self.assertEqual(
+            [line for line in lines if "mail" in line.lower()], [banner]
+        )
+        self.assertTrue(banner.endswith(" — auth service token: configured — mail: off"))
+
+    def test_a_partial_mail_config_is_off_and_logged(self):
+        lines = self._start({"MAIL_FROM": "noreply@mud.example", "AUTH_SERVICE_TOKEN": "tok"})
+        self.assertIsNone(server.AuthHandler.mailer)
+        mail_lines = [line for line in lines if line.startswith("[auth] mail:")]
+        self.assertEqual(
+            mail_lines,
+            [
+                "[auth] mail: MAIL_GMAIL_CLIENT_ID is not set",
+                "[auth] mail: MAIL_GMAIL_CLIENT_SECRET is not set",
+                "[auth] mail: MAIL_GMAIL_REFRESH_TOKEN is not set",
+            ],
+        )
+        self.assertTrue(self._banner(lines).endswith(" — mail: off"))
+        self._assert_no_secret_values(lines)
+
+    def test_the_janitor_sweeps_the_mailer_make_server_set(self):
+        # Capture the janitor instead of letting it start, then run one pass
+        # of its loop. It must reach the mailer through AuthHandler at sweep
+        # time, so a mailer swapped in afterwards is the one swept.
+        real_thread = threading.Thread
+        janitors = []
+
+        def thread(*args, **kwargs):
+            target = kwargs.get("target")
+            if getattr(target, "__name__", "") == "_janitor":
+                janitors.append(target)
+                return unittest.mock.Mock()
+            return real_thread(*args, **kwargs)
+
+        with unittest.mock.patch.object(server.threading, "Thread", thread):
+            self._start({**_FULL_MAIL_ENV, "AUTH_SERVICE_TOKEN": "tok"})
+        self.assertIsInstance(server.AuthHandler.mailer, mail.Mailer)
+        self.assertEqual(len(janitors), 1)
+
+        swapped = unittest.mock.Mock(spec=mail.Mailer)
+        server.AuthHandler.mailer = swapped
+
+        class _Stop(Exception):
+            pass
+
+        with (
+            unittest.mock.patch.object(server.time, "sleep", side_effect=[None, _Stop()]),
+            self.assertRaises(_Stop),
+        ):
+            janitors[0]()
+        swapped.sweep.assert_called_once_with()
 
 
 class StdoutFlushTest(unittest.TestCase):
