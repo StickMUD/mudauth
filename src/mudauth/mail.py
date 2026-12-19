@@ -144,6 +144,14 @@ def _address_problem(to: object) -> str | None:
         return "to must be one address"
     if not _PLAIN_ADDRESS.fullmatch(to):
         return "to must be one plain address"
+    # The pattern admits "=" and "?", so an encoded word such as
+    # "=?utf-8?q?alice?=@x" passes it and then goes out decoded, to another
+    # mailbox. Parse the header as build_raw() writes it and refuse any change.
+    msg = EmailMessage()
+    msg["To"] = to
+    parsed = msg["To"]
+    if parsed.defects or [a.addr_spec for a in parsed.addresses] != [to]:
+        return "to must be one plain address"
     return None
 
 

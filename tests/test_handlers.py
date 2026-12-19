@@ -1686,6 +1686,16 @@ class MailHandlerTest(unittest.TestCase):
         for answer in (send, result, proxied):
             self.assertEqual(answer, (403, {"error": "forbidden"}))
 
+    def test_without_a_token_both_routes_are_403_for_a_loopback_caller(self):
+        # The legacy loopback rule trusts a headerless local caller when no
+        # token is set; mail does not.
+        with _token(None):
+            send = self.post("/mail/send", _MESSAGE)
+            result = self.get(f"/mail/result?id={uuid.uuid4()}")
+        self.assertEqual(send, (403, {"error": "forbidden"}))
+        self.assertEqual(result, (403, {"error": "forbidden"}))
+        self.assertEqual(self.sent, [])
+
     def test_a_bad_message_is_400(self):
         with _token("tok"):
             status, body = self.post("/mail/send", {**_MESSAGE, "to": "nope"}, token="tok")

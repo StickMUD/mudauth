@@ -329,7 +329,7 @@ The checks run in this order, and the first that fails decides the answer:
 
 | Status | Body | Trigger |
 |--------|------|---------|
-| 403 | `{"error":"forbidden"}` | The caller is not the trusted loopback caller. Checked first, whether mail is on or not. |
+| 403 | `{"error":"forbidden"}` | The caller is not the trusted loopback caller, or `AUTH_SERVICE_TOKEN` is unset. Checked first, whether mail is on or not. |
 | 503 | `{"error":"mail is not enabled"}` | Mail is off: a required setting was missing or invalid when the service started |
 | 400 | `{"error":"<reason>"}` | A field breaks a rule above; the reason names the field, such as `to must be one address` |
 | 429 | `{"error":"hourly limit reached"}` | `MAIL_MAX_PER_HOUR` messages (default 60) were already accepted in the last hour |
@@ -348,7 +348,7 @@ until the status is no longer `pending`.
 
 | Status | Body | Trigger |
 |--------|------|---------|
-| 403 | `{"error":"forbidden"}` | The caller is not the trusted loopback caller. Checked first, whether mail is on or not. |
+| 403 | `{"error":"forbidden"}` | The caller is not the trusted loopback caller, or `AUTH_SERVICE_TOKEN` is unset. Checked first, whether mail is on or not. |
 | 503 | `{"error":"mail is not enabled"}` | Mail is off |
 | 400 | `{"error":"bad id"}` | `id` is missing, given more than once, or not a UUID in the canonical lowercase form `/mail/send` returned |
 | 404 | `{"error":"unknown id"}` | No message has this id: it was never issued, its result is more than ten minutes old, or the service restarted since |

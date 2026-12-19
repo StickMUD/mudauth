@@ -152,6 +152,8 @@ class MessageProblemTest(unittest.TestCase):
             "a@localhost",
             "a@mud.example\n",
             "a\u2028@mud.example",
+            "=?utf-8?q?alice?=@mud.example",
+            "=?us-ascii?b?YWxpY2U=?=@mud.example",
             7,
             None,
         ):
@@ -162,6 +164,20 @@ class MessageProblemTest(unittest.TestCase):
         for to in ("a.b+c@mud.example", "player+tag@mail.mud.example", "A_1-x@mud-2.example"):
             with self.subTest(to=to):
                 self.assertIsNone(mail.message_problem(to, "s", "t", None))
+
+    def test_an_accepted_recipient_is_the_to_header_on_the_wire(self):
+        for to in (
+            "a.b+c@mud.example",
+            "o!x#y$@mud.example",
+            "a=?x?=b@mud.example",
+            "x=?utf-8?q?a?=@mud.example",
+        ):
+            with self.subTest(to=to):
+                self.assertIsNone(mail.message_problem(to, "s", "t", None))
+                raw = base64.urlsafe_b64decode(
+                    mail.build_raw("mail@mud.example", to, "s", "t")
+                )
+                self.assertIn(f"\nTo: {to}\n".encode(), raw.replace(b"\r\n", b"\n"))
 
     def test_a_recipient_of_254_characters_is_accepted(self):
         to = "a" * (254 - len("@mud.example")) + "@mud.example"

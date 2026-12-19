@@ -838,7 +838,9 @@ class AuthHandler(BaseHTTPRequestHandler):
         self._json(403, {"error": "forbidden"})
 
     def _mail_send(self) -> None:
-        if not _is_trusted_loopback(self):
+        # Mail needs the token: without one, the legacy loopback rule would
+        # pass any headerless local caller through to the 503.
+        if not (_AUTH_SERVICE_TOKEN and _is_trusted_loopback(self)):
             # Drain the raw bytes, never parse them: closing a socket with
             # unread input can reset the connection before the 403 arrives,
             # and a body the parser chokes on would skip the refusal line.
@@ -861,7 +863,7 @@ class AuthHandler(BaseHTTPRequestHandler):
         self._json(status, payload)
 
     def _mail_result(self, q: dict) -> None:
-        if not _is_trusted_loopback(self):
+        if not (_AUTH_SERVICE_TOKEN and _is_trusted_loopback(self)):
             self._refuse_mail("mail-result")
             return
         mailer = AuthHandler.mailer
