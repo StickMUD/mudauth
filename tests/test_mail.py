@@ -154,6 +154,8 @@ class MessageProblemTest(unittest.TestCase):
             "a\u2028@mud.example",
             "=?utf-8?q?alice?=@mud.example",
             "=?us-ascii?b?YWxpY2U=?=@mud.example",
+            "=?utf-8?q?=0A?=@mud.example",
+            "=?utf-8?q?=0D?=@mud.example",
             7,
             None,
         ):

@@ -148,8 +148,11 @@ def _address_problem(to: object) -> str | None:
     # "=?utf-8?q?alice?=@x" passes it and then goes out decoded, to another
     # mailbox. Parse the header as build_raw() writes it and refuse any change.
     msg = EmailMessage()
-    msg["To"] = to
-    parsed = msg["To"]
+    try:
+        msg["To"] = to
+        parsed = msg["To"]
+    except Exception:  # noqa: BLE001 - e.g. ValueError for an encoded CR or LF
+        return "to must be one plain address"
     if parsed.defects or [a.addr_spec for a in parsed.addresses] != [to]:
         return "to must be one plain address"
     return None
