@@ -50,6 +50,8 @@ LDMud games get a ready-made efun: `pip install "mudauth[ldmud]"` registers
 | GET | `/auth/token-poll?nonce=` | Poll for the verified identity (returned once) |
 | POST | `/auth/login-cancel` `{nonce}` | Drop a pending login |
 | GET | `/auth/healthz` | Liveness check |
+| POST | `/mail/send` `{to, subject, text, code_digits}` | Send one message through Gmail (optional; trusted caller only) |
+| GET | `/mail/result?id=` | Whether that message was sent (trusted caller only) |
 
 ## Configuration
 
@@ -70,6 +72,15 @@ All settings are environment variables; `--env-file` loads a `KEY=VALUE` file.
 | `<PROVIDER>_CLIENT_ID` / `_CLIENT_SECRET` | — | Enables that provider |
 | `<PROVIDER>_CALLBACK_URL` | `$AUTH_CALLBACK_URL` | Per-provider override |
 | `STEAM_API_KEY` | — | Steam uses OpenID 2.0; the key is only for the persona lookup |
+| `MAIL_GMAIL_CLIENT_ID` / `_CLIENT_SECRET` | — | The Google OAuth client mail is sent through |
+| `MAIL_GMAIL_REFRESH_TOKEN` | — | Printed by `mudauth mail-authorize` |
+| `MAIL_FROM` | — | The sending address: the Gmail mailbox that gave consent, or one of its "Send mail as" addresses |
+| `MAIL_MAX_PER_HOUR` | `60` | Messages accepted in any rolling hour; more answer 429 |
+
+Mail is off unless `MAIL_GMAIL_CLIENT_ID`, `MAIL_GMAIL_CLIENT_SECRET`,
+`MAIL_GMAIL_REFRESH_TOKEN`, `MAIL_FROM` and `AUTH_SERVICE_TOKEN` are all set. A partial
+or invalid setup is logged at startup and reported by `mudauth check`. Setup steps:
+[docs/deploy.md](docs/deploy.md#7-optional-sending-mail).
 
 One more variable belongs to the *game* side, not the service: `AUTH_SERVICE_URL`
 (default `http://127.0.0.1:7700`) names the loopback listener the game talks to.
@@ -106,6 +117,15 @@ not replace it, so a caller who learns the token still cannot claim the exemptio
 through the proxy. Unset is a supported, backward-compatible default — the service warns
 at startup — but see [docs/deploy.md](docs/deploy.md) for the order to turn it on without
 taking logins down.
+
+The `/mail/` endpoints answer only that trusted caller: a loopback peer with no
+forwarding header and a matching `X-Auth-Service-Token`. Mail never turns on without the
+token. Every other caller gets 403 before any other check, whether mail is on or not,
+and the refusal is logged as an `[auth][security]` line. A proxy that maps a prefix to
+the service root forwards `/mail/` like any other path. The trusted-caller rule refuses
+such a request: it arrives with a forwarding header, and the caller does not hold the
+token. The mail log records the recipient's domain and the outcome, never the full
+address, the subject, the body, a code or a token.
 
 Both shipped proxy configs turn access logging off for `/auth/`, because the request
 line carries the nonce and the authorization code. Report vulnerabilities per

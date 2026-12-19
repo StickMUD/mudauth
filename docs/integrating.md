@@ -36,6 +36,17 @@ HTTP integration must add it itself. The token must be `A-Z a-z 0-9 _ -` only â€
 outside that charset, and the service refuses to start on a token it would
 never receive.
 
+If the service has mail set up, `GET /auth/providers` reports `"mail": true`, and the
+game can send a confirmation code. `POST /mail/send` with
+`{"to":"player@mud.example","subject":"Your Example MUD code","text":"Your code is {code}.","code_digits":6}`
+answers `202 {"id":..,"code":"042917"}`. The service has drawn the code, put it in
+place of `{code}`, and started sending. Store `code` with the player's record and compare it
+with what they type. Then poll `GET /mail/result?id=<id>` every second or two until
+`status` is `"sent"` or `"failed"`; a result is kept for ten minutes. `"sent"` means
+Google accepted the message, which does not confirm delivery. Mail requires
+`AUTH_SERVICE_TOKEN`, so the game must send `X-Auth-Service-Token` on these calls too.
+The other statuses (400, 403, 404, 429, 503) are in [protocol.md](protocol.md).
+
 ## LDMud
 
     pip install "mudauth[ldmud]"

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0 — 2026-12-18
+
+- Add: optional mail. `POST /mail/send` sends one plain-text message
+  through the Gmail API on a worker thread and can put a numeric code,
+  drawn from `secrets`, into the text; `GET /mail/result` reports whether
+  Google accepted it. Both answer only the trusted loopback caller, and
+  mail stays off unless `AUTH_SERVICE_TOKEN` is set.
+- New optional env vars `MAIL_GMAIL_CLIENT_ID`, `MAIL_GMAIL_CLIENT_SECRET`,
+  `MAIL_GMAIL_REFRESH_TOKEN`, `MAIL_FROM` and `MAIL_MAX_PER_HOUR`
+  (default 60). `/auth/providers` gains a `mail` field, and the startup
+  banner says `mail: on` or `mail: off`.
+- New commands: `mudauth mail-authorize` runs Google's one-time consent
+  and prints the refresh token; `mudauth mail-test` sends a test message
+  through the running service. `mudauth check` reports the mail settings.
+
 ## 0.2.0 — 2026-11-27
 
 - Improve: the browser page players see after signing in is redesigned for
