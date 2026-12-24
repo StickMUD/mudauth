@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- Add: optional Discord role lookup. `GET /discord/roles?user=<id>` tells the
+  game which roles a user has in one Discord server, so it can act on them.
+  A worker thread asks Discord; the endpoint answers at once with `pending`,
+  `done` or `failed`. It answers only the trusted loopback caller, and stays
+  off unless `AUTH_SERVICE_TOKEN` is set.
+- New optional env vars `DISCORD_BOT_TOKEN` and `DISCORD_GUILD_ID`.
+  `/auth/providers` gains a `discord_roles` field, and the startup banner says
+  `discord roles: on` or `discord roles: off`. `mudauth check` reports the
+  settings.
+- Improve: `mudauth.client.request()`, and with it the LDMud efun, logs a failed
+  request without the query, which can hold a sign-in nonce or a Discord id.
+
 ## 0.3.0 — 2026-12-18
 
 - Add: optional mail. `POST /mail/send` sends one plain-text message

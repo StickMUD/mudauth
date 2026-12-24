@@ -52,6 +52,7 @@ LDMud games get a ready-made efun: `pip install "mudauth[ldmud]"` registers
 | GET | `/auth/healthz` | Liveness check |
 | POST | `/mail/send` `{to, subject, text, code_digits}` | Send one message through Gmail (optional; trusted caller only) |
 | GET | `/mail/result?id=` | Whether that message was sent (trusted caller only) |
+| GET | `/discord/roles?user=` | A user's roles in one Discord server (optional; trusted caller only) |
 
 ## Configuration
 
@@ -76,11 +77,17 @@ All settings are environment variables; `--env-file` loads a `KEY=VALUE` file.
 | `MAIL_GMAIL_REFRESH_TOKEN` | — | Printed by `mudauth mail-authorize` |
 | `MAIL_FROM` | — | The sending address: the Gmail mailbox that gave consent, or one of its "Send mail as" addresses |
 | `MAIL_MAX_PER_HOUR` | `60` | Messages accepted in any rolling hour; more answer 429 |
+| `DISCORD_BOT_TOKEN` | — | The bot that looks up roles in your Discord server |
+| `DISCORD_GUILD_ID` | — | The id of that server; the bot must be in it |
 
 Mail is off unless `MAIL_GMAIL_CLIENT_ID`, `MAIL_GMAIL_CLIENT_SECRET`,
 `MAIL_GMAIL_REFRESH_TOKEN`, `MAIL_FROM` and `AUTH_SERVICE_TOKEN` are all set. A partial
 or invalid setup is logged at startup and reported by `mudauth check`. Setup steps:
 [docs/deploy.md](docs/deploy.md#7-optional-sending-mail).
+
+The role lookup is off unless `DISCORD_BOT_TOKEN`, `DISCORD_GUILD_ID` and
+`AUTH_SERVICE_TOKEN` are all set, and is logged and reported the same way. Setup steps:
+[docs/providers.md](docs/providers.md#discord-roles-optional).
 
 One more variable belongs to the *game* side, not the service: `AUTH_SERVICE_URL`
 (default `http://127.0.0.1:7700`) names the loopback listener the game talks to.

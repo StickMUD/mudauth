@@ -62,6 +62,19 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(r["status"], 0)
         self.assertTrue(r["body"])
 
+    def test_a_failed_request_is_logged_without_its_query(self):
+        user = "222222222222222222"
+        for path in (
+            f"/discord/roles?user={user}",
+            f"/discord/roles?user={user}&x=a b",  # http.client raises InvalidURL, quoting it
+            f"/discord/roles?user={user}\u00e9",  # and UnicodeEncodeError here
+        ):
+            with self.subTest(path), self.assertLogs(client._logger, level="WARNING") as logs:
+                r = client.request("GET", path, base_url="http://127.0.0.1:1", timeout=1)
+                self.assertEqual(r["status"], 0)
+            self.assertIn("GET /discord/roles failed: ", logs.output[0])
+            self.assertNotIn(user, "".join(logs.output))
+
     def test_efun_wrapper_returns_json_string(self):
         with unittest.mock.patch.object(client, "DEFAULT_BASE_URL", self.base):
             out = ldmud.auth_service_request("GET", "/auth/healthz", "")

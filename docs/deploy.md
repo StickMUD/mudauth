@@ -336,7 +336,10 @@ with their callback URLs. It warns about:
 - an `AUTH_BRAND_URL`, `AUTH_BRAND_LOGO_URL` or `AUTH_BRAND_ACCENT` that is set
   but unusable, which the browser page ignores;
 - a mail setup that is partial or invalid, or complete without `AUTH_SERVICE_TOKEN`.
-  Mail stays off in either case; see step 7.
+  Mail stays off in either case (see step 7);
+- a Discord role lookup that is partial or invalid, or complete without
+  `AUTH_SERVICE_TOKEN`. It stays off in either case; see
+  [providers.md](providers.md#discord-roles-optional).
 
 It also reports `AUTH_SERVICE_TOKEN: configured` or `AUTH_SERVICE_TOKEN: not set` —
 informational, not a problem it counts, since unset is a supported default — so you

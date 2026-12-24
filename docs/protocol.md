@@ -1,12 +1,13 @@
 # mudauth protocol
 
-`mudauth` exposes eight HTTP endpoints on a loopback listener. The game *originates*
+`mudauth` exposes nine HTTP endpoints on a loopback listener. The game *originates*
 every request; the only inbound traffic from the internet is the browser hitting
 `/auth/login/*` and `/auth/callback` through your TLS proxy. A successful
 `/auth/token-poll` returns `{"provider","provider_id","username"}` exactly once,
 then forgets the nonce. The game maps that identity to its own accounts. The two
 `/mail/` endpoints are optional: when mail is configured, the game can send a message,
-such as a confirmation code, through a Gmail mailbox.
+such as a confirmation code, through a Gmail mailbox. `/discord/roles` is optional too:
+when a Discord bot is configured, the game can ask which roles a user has in one server.
 
 | Method | Path | Purpose |
 |--------|------|---------|
@@ -18,6 +19,7 @@ such as a confirmation code, through a Gmail mailbox.
 | GET | `/auth/healthz` | Liveness check |
 | POST | `/mail/send` `{to, subject, text, code_digits}` | Send one message (optional; trusted caller only) |
 | GET | `/mail/result?id=` | Whether that message was sent (trusted caller only) |
+| GET | `/discord/roles?user=` | A user's roles in one Discord server (optional; trusted caller only) |
 
 ---
 
@@ -193,6 +195,11 @@ verifies them; it has no store to keep them in.
   such as `invalid_grant`. The service never logs the full address, the subject, the
   body, a code, the refresh token, an access token, the client secret, or Google's
   free-text error messages.
+- **Discord roles:** `/discord/roles` has the same guard as the mail endpoints, first and
+  with the same 403 and log line. The bot's token goes only to Discord: a redirect is
+  not followed, so it cannot be sent on elsewhere. A failed lookup logs Discord's HTTP
+  status and numeric error code. The service never logs the bot's token, the user's id
+  or Discord's free-text messages.
 - **Passwords:** if the game keeps a password flow alongside this one, it should require
   TLS for it. That is the game's concern; `mudauth` never sees a password.
 
@@ -209,7 +216,7 @@ origin, and the URLs that reach them carry live nonces. A malformed request line
 reaches our handler code; the stdlib's own `send_error` response for that case carries
 none of these.
 
-Any path other than the eight below answers **404** `{"error":"not found"}` — for both
+Any path other than the nine below answers **404** `{"error":"not found"}` — for both
 GET and POST. Methods other than GET and POST get the stdlib `http.server` default of
 **501**.
 
@@ -217,7 +224,7 @@ GET and POST. Methods other than GET and POST get the stdlib `http.server` defau
 
 | Status | Body | Trigger |
 |--------|------|---------|
-| 200 | `{"providers":["discord",…],"public_base":"https://mud.example","mail":false}` | Always |
+| 200 | `{"providers":["discord",…],"public_base":"https://mud.example","mail":false,"discord_roles":false}` | Always |
 
 `providers` is the sorted list of providers with complete credentials in the
 environment; `public_base` is `AUTH_PUBLIC_BASE` with any trailing slash removed.
@@ -225,7 +232,8 @@ A game should offer only the providers this call returns, and can take its brows
 base URL from `public_base` rather than configuring one of its own. `mail` is `true`
 when `/mail/send` can send: when the service started, every required `MAIL_*` setting
 was set and valid, and so was `AUTH_SERVICE_TOKEN`. A game can check it before
-offering anything that needs mail.
+offering anything that needs mail. `discord_roles` says the same of `/discord/roles` and
+the settings `DISCORD_BOT_TOKEN`, `DISCORD_GUILD_ID` and `AUTH_SERVICE_TOKEN`.
 
 ### `GET /auth/login/<provider>/<nonce>`
 
@@ -358,3 +366,32 @@ until the status is no longer `pending`.
 
 Results are kept for ten minutes from when the message was accepted, the same
 lifetime as a pending sign-in.
+
+### `GET /discord/roles?user=`
+
+Optional. Tells which roles one Discord user has in the server `DISCORD_GUILD_ID`. Only
+the trusted loopback caller may call it. The request never waits for Discord: it answers
+from memory, and a worker thread does the asking. Repeat the request every few seconds
+until the status is no longer `pending`.
+
+| Status | Body | Trigger |
+|--------|------|---------|
+| 403 | `{"error":"forbidden"}` | The caller is not the trusted loopback caller, or `AUTH_SERVICE_TOKEN` is unset. Checked first, whether the lookup is on or not. |
+| 503 | `{"error":"discord roles are not enabled"}` | The lookup is off: a required setting was missing or invalid when the service started |
+| 400 | `{"error":"user must be 15 to 21 digits"}` | `user` is missing, given more than once, or not a Discord id |
+| 200 | `{"status":"pending"}` | The lookup is queued or running; ask again |
+| 200 | `{"status":"done","member":true,"roles":["<role id>",…]}` | The user is in the server and has these roles. The list can be empty. |
+| 200 | `{"status":"done","member":false,"roles":[]}` | Discord says that this user is not in the server |
+| 200 | `{"status":"failed"}` | Discord did not say: it could not be reached, refused the request, did not finish its reply within 15 seconds, or gave an answer the service does not understand. Also when 200 lookups are already waiting. |
+
+`failed` is not an answer about the user. Keep what you knew before; do not treat it as
+"no roles". Only Discord's own error code for an unknown member (10007) gives
+`"member":false`.
+
+A `done` answer is given again for 60 seconds without asking Discord. A `failed` one is
+told once and then forgotten, so the next request starts a new lookup. An answer that
+nobody fetches is dropped after a minute or two.
+
+One request goes to Discord at a time. When Discord answers 429, the service sends
+nothing for as long as Discord asks, then tries the same user again; until then the
+answer is `pending`.

@@ -345,6 +345,59 @@ class CheckMailTest(unittest.TestCase):
             self.assertNotIn("svc-token", out)
 
 
+_ROLES_ENV = {"DISCORD_BOT_TOKEN": "fake-bot.token.value", "DISCORD_GUILD_ID": "111111111111111111"}
+
+
+class CheckRolesTest(unittest.TestCase):
+    def _check(self, env):
+        out = io.StringIO()
+        with (
+            unittest.mock.patch.dict(os.environ, {**_CHECK_BASE, **env}, clear=True),
+            unittest.mock.patch("mudauth.client.request",
+                                return_value={"status": 200, "body": "{}"}),
+            unittest.mock.patch("urllib.request.OpenerDirector.open") as network,
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(out),
+        ):
+            rc = cli.main(["check"])
+        network.assert_not_called()
+        self.assertNotIn("fake-bot.token.value", out.getvalue())
+        return rc, out.getvalue()
+
+    def test_no_role_settings_is_not_a_problem(self):
+        rc, out = self._check({})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("discord roles: not configured", out)
+
+    def test_full_config_and_token_reports_roles_on(self):
+        rc, out = self._check({**_ROLES_ENV, "AUTH_SERVICE_TOKEN": "svc-token"})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("discord roles: on, server 111111111111111111\n", out)
+
+    def test_without_the_service_token_roles_are_off_and_a_problem(self):
+        rc, out = self._check(_ROLES_ENV)
+        self.assertEqual(rc, 1)
+        self.assertIn("discord roles: off\n", out)
+        self.assertIn(
+            "  WARNING: AUTH_SERVICE_TOKEN is not set; discord roles stay off until it is", out
+        )
+
+    def test_a_partial_config_names_what_is_missing(self):
+        for name in _ROLES_ENV:
+            env = {k: v for k, v in _ROLES_ENV.items() if k != name}
+            rc, out = self._check({**env, "AUTH_SERVICE_TOKEN": "svc-token"})
+            self.assertEqual(rc, 1)
+            self.assertIn("discord roles: off\n", out)
+            self.assertIn(f"  WARNING: {name} is not set", out)
+
+    def test_a_malformed_config_is_named_without_the_token(self):
+        rc, out = self._check({"DISCORD_BOT_TOKEN": "Bot fake-bot.token.value",
+                               "DISCORD_GUILD_ID": "my-server"})
+        self.assertEqual(rc, 1)
+        self.assertIn("  WARNING: DISCORD_BOT_TOKEN ", out)
+        self.assertIn("  WARNING: DISCORD_GUILD_ID must be 15 to 21 digits", out)
+        self.assertNotIn("stay off until it is", out)
+
+
 _MAIL_ID = "0b8f6c1e-6a52-4f1b-9d1e-3f1c2a7b9e40"
 
 

@@ -15,7 +15,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
-from . import __version__, client, mail, server
+from . import __version__, client, mail, roles, server
 from .providers import SUPPORTED_PROVIDERS
 
 # Module-level so a test can shorten them.
@@ -203,6 +203,19 @@ def check(args: argparse.Namespace) -> int:
             problems += 1
     for p in enabled:
         print(f"  {p}: callback {configs[p].callback_url}")
+    roles_cfg, roles_problems = roles.load_config()
+    if roles_cfg is None and not roles_problems:
+        print("discord roles: not configured")
+    elif roles_cfg is not None and token:
+        print(f"discord roles: on, server {roles_cfg.guild_id}")
+    else:
+        print("discord roles: off")
+        for problem in roles_problems:
+            print(f"  WARNING: {problem}")
+            problems += 1
+        if roles_cfg is not None:
+            print("  WARNING: AUTH_SERVICE_TOKEN is not set; discord roles stay off until it is")
+            problems += 1
     url = _service_url()
     r = client.request("GET", "/auth/healthz", base_url=url, timeout=3)
     if r["status"] == 200:

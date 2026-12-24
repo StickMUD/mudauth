@@ -12,6 +12,7 @@ _is_trusted_loopback and docs/deploy.md for the required migration order.
 
 from __future__ import annotations
 
+import http.client
 import logging
 import os
 import re
@@ -54,6 +55,8 @@ def request(
         path = "/" + path
     url = (base_url or DEFAULT_BASE_URL).rstrip("/") + path
     method = method.upper()
+    # A query can hold a sign-in nonce or a player's Discord id.
+    logged = path.split("?", 1)[0]
 
     data = None
     headers = {"Accept": "application/json"}
@@ -81,14 +84,15 @@ def request(
     except urllib.error.HTTPError as exc:
         text = exc.read().decode("utf-8", "replace") if exc.fp else ""
         return {"status": exc.code, "body": text}
-    except ValueError as exc:
+    except (ValueError, http.client.InvalidURL) as exc:
         # http.client.putheader raises ValueError("Invalid header value %r" %
         # value) on a header it rejects, embedding the whole value -- which
         # could be the token itself despite the charset check above (e.g.
         # some other header). Log only the exception type, not its text, so a
-        # rejected header value never reaches the log.
-        _logger.warning("mudauth client %s %s failed: %s", method, path, type(exc).__name__)
+        # rejected header value never reaches the log. InvalidURL quotes the
+        # path, query included.
+        _logger.warning("mudauth client %s %s failed: %s", method, logged, type(exc).__name__)
         return {"status": 0, "body": type(exc).__name__}
     except Exception as exc:  # noqa: BLE001 — transport failure of any kind
-        _logger.warning("mudauth client %s %s failed: %s", method, path, exc)
+        _logger.warning("mudauth client %s %s failed: %s", method, logged, exc)
         return {"status": 0, "body": str(exc)}
