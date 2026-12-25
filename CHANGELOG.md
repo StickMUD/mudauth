@@ -13,6 +13,9 @@
   settings.
 - Improve: `mudauth.client.request()`, and with it the LDMud efun, logs a failed
   request without the query, which can hold a sign-in nonce or a Discord id.
+- Improve: `mudauth.client.request()`, and with it the LDMud efun, waits at most
+  2 seconds for an answer to `/discord/roles`, since the game stands still
+  meanwhile. Every other request still waits up to 10.
 
 ## 0.3.0 — 2026-12-18
 

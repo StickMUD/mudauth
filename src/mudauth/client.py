@@ -33,6 +33,11 @@ AUTH_SERVICE_TOKEN_HEADER = "X-Auth-Service-Token"
 # reject it anyway, and its ValueError embeds the whole value.
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
+# Seconds to wait for the service. A game that calls this from its own thread
+# stands still meanwhile, and the service answers a roles question from memory.
+DEFAULT_TIMEOUT = 10
+_PATH_TIMEOUTS = {"/discord/roles": 2}
+
 _logger = logging.getLogger(__name__)
 
 
@@ -42,7 +47,7 @@ def request(
     body: str | None = None,
     *,
     base_url: str | None = None,
-    timeout: float = 10,
+    timeout: float | None = None,
 ) -> dict:
     """Perform one request and return ``{"status": int, "body": str}``.
 
@@ -50,6 +55,9 @@ def request(
     outcomes: 404 unknown provider, 400 bad state). Transport failures — service
     down, timeout — return status 0 with the error text so callers can degrade
     to password login instead of raising.
+
+    Without a timeout, a request for /discord/roles waits 2 seconds, and any
+    other waits 10.
     """
     if not path.startswith("/"):
         path = "/" + path
@@ -57,6 +65,8 @@ def request(
     method = method.upper()
     # A query can hold a sign-in nonce or a player's Discord id.
     logged = path.split("?", 1)[0]
+    if timeout is None:
+        timeout = _PATH_TIMEOUTS.get(logged, DEFAULT_TIMEOUT)
 
     data = None
     headers = {"Accept": "application/json"}
