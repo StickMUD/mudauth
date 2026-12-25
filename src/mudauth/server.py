@@ -23,9 +23,11 @@ POST /auth/login-cancel   → drop a pending nonce
 POST /mail/send           → {"id":..,"code":..}; sends one message on a worker
                             thread when mail is configured
 GET  /mail/result?id=     → {"status":"pending"|"sent"|"failed"}
+GET  /discord/roles?user= → {"status":"pending"|"done"|"failed",..}; looks the
+                            user up on a worker thread when it is configured
 
-The two /mail/ endpoints answer only the trusted loopback caller (the rule
-below); anyone else gets 403 whether mail is configured or not.
+The /mail/ and /discord/ endpoints answer only the trusted loopback caller (the
+rule below); anyone else gets 403 whether the feature is configured or not.
 
 Security model (adapted from MUDdown's auth.ts for loopback):
   * random per-flow ``state`` (CSRF), unknown/expired states rejected;
@@ -60,7 +62,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, mail, providers
+from . import __version__, mail, providers, roles
 from .providers import ProviderConfig
 
 # ── Configuration ─────────────────────────────────────────────────────────────
@@ -487,6 +489,7 @@ class AuthHandler(BaseHTTPRequestHandler):
     configs: ClassVar[dict[str, ProviderConfig]] = {}
     flow: _State = None  # type: ignore[assignment]
     mailer: ClassVar[mail.Mailer | None] = None
+    role_lookup: ClassVar[roles.RoleLookup | None] = None
 
     # Quieter logging: route through print so it lands in the service log.
     # The raw request line carries live credentials (?code=, ?nonce=, Steam's
@@ -514,6 +517,8 @@ class AuthHandler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True})
         elif url.path == "/mail/result":
             self._mail_result(q)
+        elif url.path == "/discord/roles":
+            self._discord_roles(q)
         else:
             self._json(404, {"error": "not found"})
 
@@ -579,6 +584,7 @@ class AuthHandler(BaseHTTPRequestHandler):
                 "providers": sorted(self.configs.keys()),
                 "public_base": _public_base(),
                 "mail": AuthHandler.mailer is not None,
+                "discord_roles": AuthHandler.role_lookup is not None,
             },
         )
 
@@ -826,7 +832,7 @@ class AuthHandler(BaseHTTPRequestHandler):
 
     # ── /mail/send and /mail/result ───────────────────────────────────────
 
-    def _refuse_mail(self, endpoint: str) -> None:
+    def _refuse_untrusted(self, endpoint: str) -> None:
         """403 for anyone but the trusted loopback caller, with one log line.
 
         The line carries the addresses only: never the body, the query or
@@ -850,7 +856,7 @@ class AuthHandler(BaseHTTPRequestHandler):
                 length = 0
             if 0 < length <= 64 * 1024:
                 self.rfile.read(length)
-            self._refuse_mail("mail-send")
+            self._refuse_untrusted("mail-send")
             return
         body = self._read_json_body()
         mailer = AuthHandler.mailer
@@ -864,7 +870,7 @@ class AuthHandler(BaseHTTPRequestHandler):
 
     def _mail_result(self, q: dict) -> None:
         if not (_AUTH_SERVICE_TOKEN and _is_trusted_loopback(self)):
-            self._refuse_mail("mail-result")
+            self._refuse_untrusted("mail-result")
             return
         mailer = AuthHandler.mailer
         if mailer is None:
@@ -884,6 +890,22 @@ class AuthHandler(BaseHTTPRequestHandler):
             self._json(404, {"error": "unknown id"})
             return
         self._json(200, {"status": status})
+
+    # ── /discord/roles ────────────────────────────────────────────────────
+
+    def _discord_roles(self, q: dict) -> None:
+        if not (_AUTH_SERVICE_TOKEN and _is_trusted_loopback(self)):
+            self._refuse_untrusted("discord-roles")
+            return
+        lookup = AuthHandler.role_lookup
+        if lookup is None:
+            self._json(503, {"error": "discord roles are not enabled"})
+            return
+        users = q.get("user", [])
+        if len(users) != 1 or not roles.valid_user(users[0]):
+            self._json(400, {"error": "user must be 15 to 21 digits"})
+            return
+        self._json(200, lookup.ask(users[0]))
 
 
 _DECLINED_TITLE = "Sign-in cancelled"
@@ -1026,6 +1048,7 @@ def make_server(host: str, port: int) -> ThreadingHTTPServer:
     configs = _load_provider_configs()
     flow = _State()
     mail_cfg, mail_problems = mail.load_config()
+    roles_cfg, roles_problems = roles.load_config()
 
     AuthHandler.configs = configs
     AuthHandler.flow = flow
@@ -1033,6 +1056,9 @@ def make_server(host: str, port: int) -> ThreadingHTTPServer:
     # forwarding headers, which a proxy misconfiguration can make of anyone.
     # Set every time, never left over: the attribute lives on the class.
     AuthHandler.mailer = mail.Mailer(mail_cfg) if mail_cfg is not None and token else None
+    AuthHandler.role_lookup = (
+        roles.RoleLookup(roles_cfg) if roles_cfg is not None and token else None
+    )
 
     httpd = ThreadingHTTPServer((host, port), AuthHandler)
     # The port actually bound -- not the requested `port`, which is 0 on an
@@ -1057,6 +1083,9 @@ def make_server(host: str, port: int) -> ThreadingHTTPServer:
             mailer = AuthHandler.mailer
             if mailer is not None:
                 mailer.sweep()
+            role_lookup = AuthHandler.role_lookup
+            if role_lookup is not None:
+                role_lookup.sweep()
 
     threading.Thread(target=_janitor, daemon=True).start()
     if not token:
@@ -1077,9 +1106,17 @@ def make_server(host: str, port: int) -> ThreadingHTTPServer:
             "[auth] mail: the MAIL_* settings are complete, but mail stays off "
             "until AUTH_SERVICE_TOKEN is set"
         )
+    for problem in roles_problems:
+        _log(f"[auth] discord roles: {problem}")
+    if roles_cfg is not None and not token:
+        _log(
+            "[auth] discord roles: the settings are complete, but the role lookup "
+            "stays off until AUTH_SERVICE_TOKEN is set"
+        )
     _log(
         f"[auth] mudauth {__version__} on {host}:{bound_port} — "
         f"providers: {sorted(configs.keys()) or '(none configured)'} — "
+        f"discord roles: {'on' if AuthHandler.role_lookup is not None else 'off'} — "
         f"trusted proxy hops: {hops} — "
         f"auth service token: {'configured' if token else 'NOT SET'} — "
         f"mail: {'on' if AuthHandler.mailer is not None else 'off'}"

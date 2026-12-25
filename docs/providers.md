@@ -22,6 +22,44 @@ OAuth2 → add the redirect URI, and copy the Client ID and Client Secret.
 Scope requested: `identify`. `provider_id` is the Discord user id; `username` is the
 Discord username.
 
+### Discord roles (optional)
+
+`mudauth` can also tell the game which roles a user has in one Discord server:
+`GET /discord/roles`, described in [protocol.md](protocol.md#get-discordrolesuser).
+Signing in does not need this, and it needs a bot:
+
+1. In the same console, open an application and its **Bot** page, and get the bot's
+   token. The application you use for sign-in will do.
+2. Add the bot to your server, by opening this address as someone who may add bots
+   there: `https://discord.com/oauth2/authorize?client_id=<client id>&scope=bot`
+3. Copy the server's id: turn on Developer Mode in Discord's own settings, then
+   right-click the server and choose **Copy Server ID**.
+4. Set the two settings below, and `AUTH_SERVICE_TOKEN` if it is not set yet, and
+   restart the service. The startup line then says `discord roles: on`.
+
+The token goes in the first setting, without "Bot" in front, and the server's id in the
+second:
+
+    DISCORD_BOT_TOKEN=
+    DISCORD_GUILD_ID=
+
+**The bot must be in the server.**
+
+**To be checked**, because Discord's documentation does not say either for looking up
+one member:
+
+- Whether the bot needs a server permission. The address above asks for none.
+- Whether the bot needs the privileged "Server Members Intent". If every lookup fails
+  with a 403, try that switch on the **Bot** page first.
+
+The token gives control of the bot, so keep it out of chat, tickets and version
+control. `mudauth` sends it only to Discord, and never logs it or passes it to the game.
+
+When lookups fail, the log says why, as `[auth] discord roles: lookup failed: <status>
+<code>` with Discord's HTTP status and error code. A 401 means that Discord does not
+accept the token. A 404 with code 10004 is "Unknown guild", which is Discord's word for a
+server: check `DISCORD_GUILD_ID`, and that the bot was added.
+
 ## GitHub
 
 Console: <https://github.com/settings/developers> → OAuth Apps → New OAuth App. The

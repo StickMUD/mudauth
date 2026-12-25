@@ -12,6 +12,7 @@ _is_trusted_loopback and docs/deploy.md for the required migration order.
 
 from __future__ import annotations
 
+import http.client
 import logging
 import os
 import re
@@ -32,6 +33,11 @@ AUTH_SERVICE_TOKEN_HEADER = "X-Auth-Service-Token"
 # reject it anyway, and its ValueError embeds the whole value.
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
+# Seconds to wait for the service. A game that calls this from its own thread
+# stands still meanwhile, and the service answers a roles question from memory.
+DEFAULT_TIMEOUT = 10
+_PATH_TIMEOUTS = {"/discord/roles": 2}
+
 _logger = logging.getLogger(__name__)
 
 
@@ -41,7 +47,7 @@ def request(
     body: str | None = None,
     *,
     base_url: str | None = None,
-    timeout: float = 10,
+    timeout: float | None = None,
 ) -> dict:
     """Perform one request and return ``{"status": int, "body": str}``.
 
@@ -49,11 +55,18 @@ def request(
     outcomes: 404 unknown provider, 400 bad state). Transport failures — service
     down, timeout — return status 0 with the error text so callers can degrade
     to password login instead of raising.
+
+    Without a timeout, a request for /discord/roles waits 2 seconds, and any
+    other waits 10.
     """
     if not path.startswith("/"):
         path = "/" + path
     url = (base_url or DEFAULT_BASE_URL).rstrip("/") + path
     method = method.upper()
+    # A query can hold a sign-in nonce or a player's Discord id.
+    logged = path.split("?", 1)[0]
+    if timeout is None:
+        timeout = _PATH_TIMEOUTS.get(logged, DEFAULT_TIMEOUT)
 
     data = None
     headers = {"Accept": "application/json"}
@@ -81,14 +94,15 @@ def request(
     except urllib.error.HTTPError as exc:
         text = exc.read().decode("utf-8", "replace") if exc.fp else ""
         return {"status": exc.code, "body": text}
-    except ValueError as exc:
+    except (ValueError, http.client.InvalidURL) as exc:
         # http.client.putheader raises ValueError("Invalid header value %r" %
         # value) on a header it rejects, embedding the whole value -- which
         # could be the token itself despite the charset check above (e.g.
         # some other header). Log only the exception type, not its text, so a
-        # rejected header value never reaches the log.
-        _logger.warning("mudauth client %s %s failed: %s", method, path, type(exc).__name__)
+        # rejected header value never reaches the log. InvalidURL quotes the
+        # path, query included.
+        _logger.warning("mudauth client %s %s failed: %s", method, logged, type(exc).__name__)
         return {"status": 0, "body": type(exc).__name__}
     except Exception as exc:  # noqa: BLE001 — transport failure of any kind
-        _logger.warning("mudauth client %s %s failed: %s", method, path, exc)
+        _logger.warning("mudauth client %s %s failed: %s", method, logged, exc)
         return {"status": 0, "body": str(exc)}

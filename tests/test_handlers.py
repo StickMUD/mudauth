@@ -28,7 +28,7 @@ import urllib.request
 import uuid
 from urllib.parse import parse_qs, quote, urlparse
 
-from mudauth import mail, providers, server
+from mudauth import mail, providers, roles, server
 from mudauth.providers import ProviderConfig, ProviderUser
 
 
@@ -1962,6 +1962,248 @@ class MailStartupTest(unittest.TestCase):
         ):
             janitors[0]()
         swapped.sweep.assert_called_once_with()
+
+
+_ROLES_CONFIG = roles.RolesConfig(bot_token="fake.bot.token", guild_id="111111111111111111")
+_DISCORD_USER = "222222222222222222"
+_ROLES_PATH = f"/discord/roles?user={_DISCORD_USER}"
+
+
+class RolesHandlerTest(unittest.TestCase):
+    """/discord/roles on a real server, with a fake fetch."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._orig_configs = server.AuthHandler.configs
+        cls._orig_flow = server.AuthHandler.flow
+        cls._orig_lookup = server.AuthHandler.role_lookup
+        server.AuthHandler.configs = {}
+        server.AuthHandler.flow = server._State()
+        cls.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.AuthHandler)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        server.AuthHandler.configs = cls._orig_configs
+        server.AuthHandler.flow = cls._orig_flow
+        server.AuthHandler.role_lookup = cls._orig_lookup
+
+    def setUp(self):
+        self.answer = {"status": "done", "member": True, "roles": ["41", "42"]}
+        self.asked = []
+        # A cleared gate is a Discord that hangs.
+        self.gate = threading.Event()
+        self.gate.set()
+        self.addCleanup(self.gate.set)
+
+        def fetch(cfg, user):
+            self.asked.append(user)
+            self.gate.wait(30)
+            return self.answer
+
+        server.AuthHandler.role_lookup = roles.RoleLookup(_ROLES_CONFIG, fetch=fetch)
+
+    def get(self, path, token=None, headers=None):
+        all_headers = dict(headers or {})
+        if token is not None:
+            all_headers[server.AUTH_SERVICE_TOKEN_HEADER] = token
+        req = urllib.request.Request(self.base + path, headers=all_headers)
+        try:
+            with _opener().open(req) as r:
+                return r.status, json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read().decode())
+
+    def _settled(self):
+        deadline = time.monotonic() + 10
+        while True:
+            status, body = self.get(_ROLES_PATH, token="tok")
+            if body.get("status") != "pending" or time.monotonic() > deadline:
+                return status, body
+            time.sleep(0.01)
+
+    def test_providers_reports_whether_roles_are_on(self):
+        self.assertIs(self.get("/auth/providers")[1]["discord_roles"], True)
+        server.AuthHandler.role_lookup = None
+        self.assertIs(self.get("/auth/providers")[1]["discord_roles"], False)
+
+    def test_a_trusted_request_is_pending_then_done(self):
+        self.gate.clear()
+        with _token("tok"):
+            self.assertEqual(self.get(_ROLES_PATH, token="tok"), (200, {"status": "pending"}))
+            self.gate.set()
+            self.assertEqual(self._settled(), (200, self.answer))
+        self.assertEqual(self.asked, [_DISCORD_USER])
+
+    def test_someone_who_is_not_a_member(self):
+        self.answer = {"status": "done", "member": False, "roles": []}
+        with _token("tok"):
+            self.assertEqual(self._settled(), (200, self.answer))
+
+    def test_a_failed_lookup_is_200_failed(self):
+        self.answer = {"status": "failed"}
+        with _token("tok"):
+            self.assertEqual(self._settled(), (200, {"status": "failed"}))
+
+    def test_the_answer_comes_within_100_ms_while_discord_hangs(self):
+        self.gate.clear()
+        fetch = server.AuthHandler.role_lookup._fetch
+        times = []
+        with _token("tok"):
+            for n in range(10):
+                # A new lookup and user each time, so each request starts a worker.
+                server.AuthHandler.role_lookup = roles.RoleLookup(_ROLES_CONFIG, fetch=fetch)
+                path = f"/discord/roles?user={int(_DISCORD_USER) + n}"
+                start = time.monotonic()
+                self.assertEqual(self.get(path, token="tok"), (200, {"status": "pending"}))
+                times.append(time.monotonic() - start)
+        # The best of ten: a busy machine may slow any one of them.
+        self.assertLess(min(times), 0.1)
+
+    def test_anyone_but_the_trusted_caller_is_403_and_asks_nothing(self):
+        proxied = {"X-Forwarded-For": "203.0.113.9"}
+        for lookup in (server.AuthHandler.role_lookup, None):
+            server.AuthHandler.role_lookup = lookup
+            for configured, token, headers in (
+                ("tok", None, None),
+                ("tok", "tok-wrong", None),
+                ("tok", "tok", proxied),
+                (None, None, None),
+                (None, "tok", None),
+            ):
+                with _token(configured):
+                    self.assertEqual(
+                        self.get(_ROLES_PATH, token=token, headers=headers),
+                        (403, {"error": "forbidden"}),
+                    )
+        self.assertEqual(self.asked, [])
+
+    def test_not_enabled_is_503(self):
+        server.AuthHandler.role_lookup = None
+        with _token("tok"):
+            self.assertEqual(
+                self.get(_ROLES_PATH, token="tok"),
+                (503, {"error": "discord roles are not enabled"}),
+            )
+
+    def test_a_user_that_is_not_15_to_21_digits_is_400(self):
+        user = _DISCORD_USER
+        with _token("tok"):
+            for query in (
+                "", "?user=", "?user=" + "1" * 14, "?user=" + "1" * 22, f"?user={user}a",
+                f"?user={user}%0A", f"?user=%20{user}", "?user=" + quote("\u0661" * 18),
+                f"?user={user}&user={user}", f"?id={user}",
+            ):
+                self.assertEqual(
+                    self.get(f"/discord/roles{query}", token="tok"),
+                    (400, {"error": "user must be 15 to 21 digits"}),
+                    query,
+                )
+        self.assertEqual(self.asked, [])
+
+    def test_the_service_log_holds_no_user_and_no_token(self):
+        out = io.StringIO()
+        with _token("tok"), contextlib.redirect_stdout(out):
+            self._settled()
+            self.get(_ROLES_PATH, token="tok-wrong")
+        log = out.getvalue()
+        self.assertIn(
+            "[auth][security] discord-roles: refused — peer=127.0.0.1 claimed=127.0.0.1", log
+        )
+        for secret in (_DISCORD_USER, "tok", _ROLES_CONFIG.bot_token):
+            self.assertNotIn(secret, log)
+
+
+_FULL_ROLES_ENV = {
+    "DISCORD_BOT_TOKEN": "fake-bot.token.value",
+    "DISCORD_GUILD_ID": "111111111111111111",
+}
+
+
+class RolesStartupTest(unittest.TestCase):
+    """make_server() turns the role lookup on only with a full config and the token."""
+
+    def setUp(self):
+        patchers = [
+            unittest.mock.patch.object(server, name, getattr(server, name))
+            for name in ("_TRUSTED_PROXY_HOPS", "_AUTH_SERVICE_TOKEN")
+        ] + [
+            unittest.mock.patch.object(server.AuthHandler, name, getattr(server.AuthHandler, name))
+            for name in ("configs", "flow", "mailer", "role_lookup")
+        ]
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _start(self, env):
+        """Start a server; return its banner and its lines about roles."""
+        out = io.StringIO()
+        with (
+            unittest.mock.patch.dict(os.environ, env, clear=True),
+            contextlib.redirect_stdout(out),
+        ):
+            httpd = server.make_server("127.0.0.1", 0)
+        self.addCleanup(AuthServiceTokenConfigTest._serve_and_close, httpd)
+        self.assertNotIn(_FULL_ROLES_ENV["DISCORD_BOT_TOKEN"], out.getvalue())
+        lines = out.getvalue().splitlines()
+        banner = next(line for line in lines if f"mudauth {server.__version__} on " in line)
+        return banner, [line for line in lines if line.startswith("[auth] discord roles:")]
+
+    def test_a_full_config_and_a_token_turn_roles_on(self):
+        banner, lines = self._start({**_FULL_ROLES_ENV, "AUTH_SERVICE_TOKEN": "tok"})
+        self.assertIsInstance(server.AuthHandler.role_lookup, roles.RoleLookup)
+        self.assertIn(" — discord roles: on — ", banner)
+        self.assertEqual(lines, [])
+
+    def test_a_full_config_without_a_token_leaves_roles_off_and_says_why(self):
+        banner, lines = self._start(_FULL_ROLES_ENV)
+        self.assertIsNone(server.AuthHandler.role_lookup)
+        self.assertIn(" — discord roles: off — ", banner)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("AUTH_SERVICE_TOKEN", lines[0])
+
+    def test_no_config_is_off_without_a_line_and_replaces_an_earlier_lookup(self):
+        server.AuthHandler.role_lookup = roles.RoleLookup(_ROLES_CONFIG)
+        banner, lines = self._start({"AUTH_SERVICE_TOKEN": "tok"})
+        self.assertIsNone(server.AuthHandler.role_lookup)
+        self.assertIn(" — discord roles: off — ", banner)
+        self.assertEqual(lines, [])
+
+    def test_a_partial_config_is_off_and_logged(self):
+        _, lines = self._start(
+            {"DISCORD_BOT_TOKEN": "fake-bot.token.value", "AUTH_SERVICE_TOKEN": "tok"}
+        )
+        self.assertIsNone(server.AuthHandler.role_lookup)
+        self.assertEqual(lines, ["[auth] discord roles: DISCORD_GUILD_ID is not set"])
+
+    def test_the_janitor_sweeps_the_lookup(self):
+        real_thread = threading.Thread
+        janitors = []
+
+        def thread(*args, **kwargs):
+            if getattr(kwargs.get("target"), "__name__", "") == "_janitor":
+                janitors.append(kwargs["target"])
+                return unittest.mock.Mock()
+            return real_thread(*args, **kwargs)
+
+        with unittest.mock.patch.object(server.threading, "Thread", thread):
+            self._start({})
+        lookup = unittest.mock.Mock(spec=roles.RoleLookup)
+        server.AuthHandler.role_lookup = lookup
+
+        class _Stop(Exception):
+            pass
+
+        with (
+            unittest.mock.patch.object(server.time, "sleep", side_effect=[None, _Stop()]),
+            self.assertRaises(_Stop),
+        ):
+            janitors[0]()
+        lookup.sweep.assert_called_once_with()
 
 
 class StdoutFlushTest(unittest.TestCase):

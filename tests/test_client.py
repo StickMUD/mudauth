@@ -1,6 +1,8 @@
 import json
 import os
+import socket
 import threading
+import time
 import unittest
 import unittest.mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -61,6 +63,51 @@ class ClientTest(unittest.TestCase):
         r = client.request("GET", "/", base_url="http://127.0.0.1:1", timeout=1)
         self.assertEqual(r["status"], 0)
         self.assertTrue(r["body"])
+
+    def test_a_roles_question_does_not_wait_long_for_a_silent_service(self):
+        # The kernel accepts the connection, and nobody ever replies.
+        with socket.create_server(("127.0.0.1", 0)) as silent:
+            base = f"http://127.0.0.1:{silent.getsockname()[1]}"
+            start = time.monotonic()
+            with (
+                unittest.mock.patch.object(client, "DEFAULT_BASE_URL", base),
+                self.assertLogs(client._logger, level="WARNING"),
+            ):
+                out = ldmud.auth_service_request("GET", "/discord/roles?user=1", "")
+            took = time.monotonic() - start
+        self.assertEqual(json.loads(out)["status"], 0)
+        self.assertGreater(took, 1.5)
+        self.assertLess(took, 4)
+
+    def test_only_a_roles_question_has_the_short_limit(self):
+        for path, given, limit in (
+            ("/discord/roles?user=222222222222222222", {}, 2),
+            ("discord/roles", {}, 2),
+            ("/discord/roles", {"timeout": 7}, 7),
+            ("/auth/login?next=/discord/roles", {}, 10),
+            ("/auth/token-poll?nonce=n", {}, 10),
+            ("/mail/send", {}, 10),
+        ):
+            with (
+                self.subTest(path, **given),
+                unittest.mock.patch("urllib.request.urlopen", side_effect=OSError) as urlopen,
+                self.assertLogs(client._logger, level="WARNING"),
+            ):
+                client.request("GET", path, base_url=self.base, **given)
+                self.assertEqual(urlopen.call_args.kwargs["timeout"], limit)
+
+    def test_a_failed_request_is_logged_without_its_query(self):
+        user = "222222222222222222"
+        for path in (
+            f"/discord/roles?user={user}",
+            f"/discord/roles?user={user}&x=a b",  # http.client raises InvalidURL, quoting it
+            f"/discord/roles?user={user}\u00e9",  # and UnicodeEncodeError here
+        ):
+            with self.subTest(path), self.assertLogs(client._logger, level="WARNING") as logs:
+                r = client.request("GET", path, base_url="http://127.0.0.1:1", timeout=1)
+                self.assertEqual(r["status"], 0)
+            self.assertIn("GET /discord/roles failed: ", logs.output[0])
+            self.assertNotIn(user, "".join(logs.output))
 
     def test_efun_wrapper_returns_json_string(self):
         with unittest.mock.patch.object(client, "DEFAULT_BASE_URL", self.base):

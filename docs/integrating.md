@@ -47,6 +47,24 @@ Google accepted the message, which does not confirm delivery. Mail requires
 `AUTH_SERVICE_TOKEN`, so the game must send `X-Auth-Service-Token` on these calls too.
 The other statuses (400, 403, 404, 429, 503) are in [protocol.md](protocol.md).
 
+If the service has a Discord bot set up, `GET /auth/providers` reports
+`"discord_roles": true`, and the game can ask which roles a player has in your Discord
+server. Call `GET /discord/roles?user=<id>` with the `provider_id` of a player who signed
+in with Discord:
+
+1. `{"status":"pending"}` means that the service is asking Discord. Ask again every few
+   seconds, and stop after ten tries or so; a later check can start over.
+2. `{"status":"done","member":true,"roles":["<role id>",…]}` is the answer. Compare role
+   **ids**, not names: a name can change. `"member":false` means that Discord says the
+   player is not in the server.
+3. `{"status":"failed"}` means that Discord did not say. **Never read it as "no roles".**
+   Keep what you knew before and check again later. The same goes for giving up on
+   `pending`, for any other HTTP status, and for a service that is down.
+
+The service answers at once from memory, so a game whose HTTP call blocks can use it. An
+answer is up to a minute old. Like mail, this needs `AUTH_SERVICE_TOKEN`. To set up the
+bot, see [providers.md](providers.md#discord-roles-optional).
+
 ## LDMud
 
     pip install "mudauth[ldmud]"
