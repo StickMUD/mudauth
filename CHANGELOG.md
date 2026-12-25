@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-24
 
 - Add: optional Discord role lookup. `GET /discord/roles?user=<id>` tells the
   game which roles a user has in one Discord server, so it can act on them.

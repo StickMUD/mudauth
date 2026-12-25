@@ -3,4 +3,4 @@
 Originally developed as the StickMUD auth service; see README.md for credits.
 """
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
